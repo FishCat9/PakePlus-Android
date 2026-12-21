@@ -32,6 +32,19 @@
   const STATUS_OPTIONS = ["想看", "在看", "看完", "弃番"];
   const LEGACY_CATEGORY_ALIASES = new Map([["\u5c0f\u8bf4", "novel"], ["书籍", "novel"]]);
   const HIGHLIGHT_COLORS = ["", "#e7eee9", "#f3e8b6", "#f0d7d7", "#d9e7f1"];
+  /* 详细评价的结构化段落：8 段，其中 6 段进入六角图。angle 为图上的角度（0=右，顺时针向下）。 */
+  const REVIEW_SECTIONS = [
+    { id: "summary", emoji: "📝", name: "梗概", axis: false },
+    { id: "plot", emoji: "🎬", name: "剧情", axis: true, angle: -60 },
+    { id: "pacing", emoji: "🪄", name: "节奏", axis: true, angle: 0 },
+    { id: "character", emoji: "💡", name: "人物", axis: true, angle: 60 },
+    { id: "visual", emoji: "🖼️", name: "画面", axis: true, angle: 120 },
+    { id: "emotion", emoji: "📈", name: "情绪", axis: true, angle: 180 },
+    { id: "complete", emoji: "🧩", name: "完整", axis: true, angle: -120 },
+    { id: "flaw", emoji: "🤧", name: "缺陷", axis: false }
+  ];
+  const REVIEW_SECTION_MAP = Object.fromEntries(REVIEW_SECTIONS.map((item) => [item.id, item]));
+  const AXIS_SECTIONS = REVIEW_SECTIONS.filter((item) => item.axis);
   const SKIM_TYPE_OPTIONS = [
     { id: "book", name: "书籍", category: "novel" },
     { id: "movie", name: "电影", category: "movie" },
@@ -62,6 +75,14 @@
     datePickerValue: "",
     newEntryCategory: "",
     newEntryDraft: null,
+    tmdbBaseUrl: "",
+    bgmBaseUrl: "",
+    neoBaseUrl: "",
+    nameFormat: "zh",
+    neoBase: "",
+    searchSource: "bangumi",
+    searchResults: [],
+    subOrderGroup: "",
     excerptAdding: false,
     excerptEditingId: null,
     excerptImageId: null,
@@ -294,12 +315,6 @@
     closeModal();
   }
 
-  function formatBytes(bytes) {
-    const number = Number(bytes || 0);
-    if (number < 1024) return `${number} B`;
-    if (number < 1024 * 1024) return `${(number / 1024).toFixed(1)} KB`;
-    return `${(number / 1024 / 1024).toFixed(1)} MB`;
-  }
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, Number(value) || 0));
@@ -317,20 +332,26 @@
     return SUBCATEGORY_GROUP_MAP[idOrCategory] || SUBCATEGORY_GROUP_MAP[categoryGroupId(idOrCategory)] || SUBCATEGORY_GROUPS[0];
   }
 
-  function subcategoriesForCategory(categoryId) {
-    const groupId = categoryGroupId(categoryId);
+  function subcategoryOrderValue(item) {
+    const value = Number(item.sortOrder);
+    return Number.isFinite(value) ? value : Number.MAX_SAFE_INTEGER;
+  }
+
+  function subcategoriesForGroup(groupId) {
+    const group = getSubcategoryGroup(groupId).id;
     return state.subcategories
-      .filter((item) => (item.group || categoryGroupId(item.category)) === groupId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      .filter((item) => getSubcategoryGroup(item.group || item.category).id === group)
+      .sort((a, b) => (subcategoryOrderValue(a) - subcategoryOrderValue(b)) || a.createdAt.localeCompare(b.createdAt));
+  }
+
+  function subcategoriesForCategory(categoryId) {
+    return subcategoriesForGroup(categoryGroupId(categoryId));
   }
 
   function getSubcategory(id) {
     return state.subcategories.find((item) => item.id === id) || null;
   }
 
-  function subcategoryLabel(id) {
-    return getSubcategory(id)?.name || "未分类";
-  }
 
   function categoryKey(value, fallback = "movie") {
     const clean = String(value ?? "").trim();
@@ -384,8 +405,19 @@
       group,
       category: categoryKey(source.category, groupConfig.defaultCategory),
       name: String(source.name || "未命名子分类"),
+      sortOrder: Number.isFinite(Number(source.sortOrder)) ? Number(source.sortOrder) : null,
       createdAt: source.createdAt || new Date().toISOString()
     };
+  }
+
+  function normalizeDimScores(source) {
+    const raw = source && typeof source === "object" ? source : {};
+    const scores = {};
+    AXIS_SECTIONS.forEach((axis) => {
+      const value = Number(raw[axis.id]);
+      scores[axis.id] = Number.isFinite(value) ? Math.round(clamp(value, 0, 5) * 10) / 10 : 0;
+    });
+    return scores;
   }
 
   function normalizeEntry(item) {
@@ -414,6 +446,7 @@
       summary: String(source.summary || ""),
       leadRole: String(source.leadRole || ""),
       supportRole: String(source.supportRole || ""),
+      dimScores: normalizeDimScores(source.dimScores),
       detailHtml: String(source.detailHtml || ""),
       reviewImageIds: Array.isArray(source.reviewImageIds) ? source.reviewImageIds.filter(Boolean) : [],
       createdAt: source.createdAt || new Date().toISOString(),
@@ -466,6 +499,10 @@
     const assetId = entry.coverImageId;
     const asset = state.assetsById.get(assetId);
     if (asset) return `<img src="${escapeAttr(assetUrl(assetId))}" alt="${escapeAttr(entry.title || "封面图")}" loading="lazy">`;
+    const remote = String(entry.coverUrl || "").trim();
+    if (remote) {
+      return `<img class="cover-remote" src="${escapeAttr(remote)}" alt="${escapeAttr(entry.title || "封面图")}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.classList.add('cover-remote-failed');this.remove()">`;
+    }
     return `<div class="cover-placeholder"><span>${detail ? "NO COVER" : "无封面"}</span></div>`;
   }
 
@@ -563,6 +600,13 @@
   async function loadMeta() {
     state.lastBackupAt = await DB.getMeta("lastBackupAt", null);
     state.backupRecords = await DB.getMeta("backupRecords", []);
+    state.tmdbBaseUrl = await DB.getMeta("tmdbBaseUrl", "");
+    state.bgmBaseUrl = await DB.getMeta("bgmBaseUrl", "");
+    state.neoBaseUrl = await DB.getMeta("neoBaseUrl", "");
+    state.nameFormat = (await DB.getMeta("nameFormat", "zh")) === "zh-en" ? "zh-en" : "zh";
+    state.searchSource = await DB.getMeta("searchSource", "neodb");
+    /* 旧版本把 Key 存在本机，这里清掉，之后 Key 只放在代理后端 */
+    if (await DB.getMeta("tmdbApiKey", "")) await DB.remove(DB.STORES.meta, "tmdbApiKey");
   }
 
   function logCategoryCounts() {
@@ -1087,6 +1131,7 @@
     else if (state.categoryFilter !== "all") filtered = allEntries.filter((entry) => (entry.subcategoryIds || []).includes(state.categoryFilter));
     filtered = sortEntries(filtered);
     const subcategories = subcategoriesForCategory(category.id);
+    const ordering = state.subOrderGroup === category.id;
 
     return `
       <section class="page-header">
@@ -1102,10 +1147,13 @@
 
       <div class="toolbar">
         <div class="toolbar-left">
-          <div class="chip-row">
+          <div class="chip-row${ordering ? " is-ordering" : ""}" data-drag-container="subcategory" data-drag-group="${escapeAttr(category.id)}">
             <button class="chip ${state.categoryFilter === "all" ? "active" : ""}" type="button" data-action="set-filter" data-filter="all">全部 <span>${allEntries.length}</span></button>
             <button class="chip ${state.categoryFilter === "uncategorized" ? "active" : ""}" type="button" data-action="set-filter" data-filter="uncategorized">未分类</button>
-            ${subcategories.map((item) => `<button class="chip ${state.categoryFilter === item.id ? "active" : ""}" type="button" data-action="set-filter" data-filter="${escapeAttr(item.id)}">${escapeHtml(item.name)}</button>`).join("")}
+            ${subcategories.map((item, index) => ordering
+              ? `<div class="chip chip-order${state.categoryFilter === item.id ? " active" : ""}" data-drag-id="${escapeAttr(item.id)}"><span class="chip-grip" aria-hidden="true">⠿</span><button class="chip-order-name" type="button" data-action="set-filter" data-filter="${escapeAttr(item.id)}">${escapeHtml(item.name)}</button></div>`
+              : `<button class="chip ${state.categoryFilter === item.id ? "active" : ""}" type="button" data-drag-id="${escapeAttr(item.id)}" data-action="set-filter" data-filter="${escapeAttr(item.id)}">${escapeHtml(item.name)}</button>`).join("")}
+            ${subcategories.length > 1 ? `<button class="chip chip-order-toggle ${ordering ? "active" : ""}" type="button" data-action="toggle-sub-order" data-category="${category.id}">${ordering ? "完成排序" : "拖动排序"}</button>` : ""}
           </div>
         </div>
         <div class="toolbar-right">
@@ -1363,19 +1411,214 @@
     return `<button class="detail-link" type="button" data-action="${escapeAttr(action)}" data-value="${escapeAttr(clean)}">${escapeHtml(clean)}</button>`;
   }
 
+  function readPeopleList() {
+    const raw = document.querySelector("#entry-people")?.value || "";
+    try {
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((item) => item && item.label) : [];
+    } catch (error) {
+      return [];
+    }
+  }
+
+  function writePeopleList(list) {
+    const input = document.querySelector("#entry-people");
+    if (input) input.value = JSON.stringify(list);
+    state.currentPeople = list;
+  }
+
+  /* 从「A, B(饰)」这类文本里去掉某个人 */
+  function removePersonFromText(text, label) {
+    return String(text || "")
+      .split(/\s*[,，、;；/]\s*/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .filter((item) => {
+        if (item === label) return false;
+        const hit = /[(（]([^)）]+)[)）]\s*$/.exec(item);
+        return !(hit && hit[1].trim() === label);
+      })
+      .join(", ");
+  }
+
+  function replacePersonInText(text, oldLabel, newLabel) {
+    return String(text || "")
+      .split(/\s*[,，、;；/]\s*/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((item) => {
+        if (item === oldLabel) return newLabel;
+        const hit = /[(（]([^)）]+)[)）]\s*$/.exec(item);
+        if (hit && hit[1].trim() === oldLabel) return item.replace(oldLabel, newLabel);
+        return item;
+      })
+      .join(", ");
+  }
+
+  function peopleEditorMarkup(people) {
+    const list = Array.isArray(people) ? people : [];
+    if (!list.length) return `<p class="people-empty">还没有人物。导入作品会自动带上，也可以手动在主角/配角里写。</p>`;
+    return list
+      .map((person, index) => `
+        <div class="people-row">
+          ${person.avatar ? `<img class="people-avatar" src="${escapeAttr(person.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'">` : `<span class="people-avatar people-avatar-empty">${escapeHtml((person.name || "").slice(0, 1))}</span>`}
+          <div class="people-info">
+            <strong>${escapeHtml(person.label || person.name || "")}</strong>
+            ${person.original ? `<small>${escapeHtml(person.original)}</small>` : ""}
+          </div>
+          <div class="people-buttons">
+            <button class="button subtle" type="button" data-action="edit-person" data-name="${escapeAttr(person.label || "")}">改</button>
+            <button class="button subtle danger-text" type="button" data-action="delete-person" data-name="${escapeAttr(person.label || "")}">删</button>
+          </div>
+        </div>`)
+      .join("");
+  }
+
+  function refreshPeopleEditor() {
+    const list = readPeopleList();
+    state.currentPeople = list;
+    const box = document.querySelector("#people-editor");
+    if (box) box.innerHTML = peopleEditorMarkup(list);
+    refreshCastPreview();
+  }
+
+  function refreshCastPreview() {
+    const people = document.querySelector("#entry-people") ? readPeopleList() : (state.currentPeople || []);
+    if (document.querySelector("#entry-people")) state.currentPeople = people;
+    [["lead", "#entry-lead-role"], ["support", "#entry-support-role"]].forEach(([key, selector]) => {
+      const target = document.querySelector(`[data-cast-preview="${key}"]`);
+      const input = document.querySelector(selector);
+      if (!target || !input) return;
+      const value = input.value.trim();
+      target.innerHTML = value ? `<span class="cast-preview-label">点名字看人物卡</span>${personChips(value, people)}` : "";
+    });
+  }
+
+  function personChips(text, people) {
+    if (!text) return `<span class="detail-empty">/</span>`;
+    const list = String(text).split(/\s*,\s*/).map((item) => item.trim()).filter(Boolean);
+    const map = new Map((people || []).filter((item) => item && item.label).map((item) => [item.label, item]));
+    const list0 = (people || []).filter((item) => item && item.label);
+    const findPerson = (text) => {
+      const key = String(text || "").trim();
+      if (!key) return null;
+      return list0.find((item) => item.label === key)
+        || list0.find((item) => item.name === key)
+        || list0.find((item) => item.original && item.original.toLowerCase() === key.toLowerCase())
+        || null;
+    };
+    const resolve = (text) => {
+      const direct = findPerson(text);
+      if (direct) return direct.label;
+      /* 手填的「角色名(演员名)」：括号里的演员名，中文英文原名都认 */
+      const hit = /[(（]([^)）]+)[)）]\s*$/.exec(text);
+      const inner = hit ? hit[1].trim() : "";
+      if (inner) {
+        const person = findPerson(inner) || list0.find((item) => item.name && inner.includes(item.name)) || list0.find((item) => item.original && item.original.toLowerCase().includes(inner.toLowerCase()));
+        if (person) return person.label;
+      }
+      /* 只有角色名时，按「有人在里面」兜底匹配 */
+      const loose = list0.find((item) => item.name && text.includes(item.name));
+      return loose ? loose.label : "";
+    };
+    return list
+      .map((name) => {
+        const key = resolve(name);
+        if (!key) return `<span>${escapeHtml(name)}</span>`;
+        /* 写成「角色(演员)」时，页面只露角色名，演员名留在人物卡里 */
+        const bracket = /[(（][^)）]*[)）]\s*$/.exec(name);
+        const shown = bracket ? name.slice(0, bracket.index).trim() || name : name;
+        return `<button type="button" class="person-chip" data-action="person-card" data-name="${escapeAttr(key)}" title="${escapeAttr(name)}">${escapeHtml(shown)}</button>`;
+      })
+      .join(", ");
+  }
+
+  function openPersonCard(name) {
+    const person = (state.currentPeople || []).find((item) => item && item.label === name);
+    if (!person) return;
+    const bio = String(person.bio || "");
+    const brief = bio.length > 96;
+    openModal(`
+      <div class="person-card">
+        ${person.avatar ? `<img class="person-avatar" src="${escapeAttr(person.avatar)}" alt="${escapeAttr(person.name || name)}" referrerpolicy="no-referrer">` : `<div class="person-avatar person-avatar-empty">${escapeHtml((person.name || name).slice(0, 1))}</div>`}
+        <div class="person-body">
+          <h2>${escapeHtml(person.name || name)}</h2>
+          ${person.original ? `<p class="person-orig">${escapeHtml(person.original)}</p>` : ""}
+          ${person.character ? `<p class="person-meta">饰 ${escapeHtml(person.character)}</p>` : ""}
+          ${person.birth ? `<p class="person-meta">${escapeHtml(person.birth)}${person.death ? ` — ${escapeHtml(person.death)}` : ""}</p>` : ""}
+          ${bio
+            ? `<div class="person-bio" data-collapsed="${brief ? "1" : "0"}">${escapeHtml(bio)}</div>
+               ${brief ? `<button class="person-bio-toggle" type="button" data-action="toggle-person-bio">展开全文</button>` : ""}`
+            : `<p class="person-bio">暂无简介</p>`}
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="button" type="button" data-action="edit-person" data-name="${escapeAttr(person.label || name)}">编辑</button>
+        ${(state.route.name === "entry" || document.querySelector("#entry-people")) ? `<button class="button danger" type="button" data-action="delete-person" data-name="${escapeAttr(person.label || name)}">删除此人</button>` : ""}
+        <button class="button primary" type="button" data-action="close-modal">关闭</button>
+      </div>
+    `);
+  }
+
+  function openPersonEditor(label) {
+    const person = (state.currentPeople || []).find((item) => item && item.label === label);
+    if (!person) return;
+    openModal(`
+      <h2>编辑人物</h2>
+      <p>改完会直接写进这条记录，简介太长也没关系。</p>
+      <div class="field"><label for="pe-name">名字</label><input class="input" id="pe-name" type="text" value="${escapeAttr(person.name || "")}"></div>
+      <div class="field"><label for="pe-original">英文原名 <span class="hint">选填</span></label><input class="input" id="pe-original" type="text" value="${escapeAttr(person.original || "")}"></div>
+      <div class="field"><label for="pe-character">角色 <span class="hint">选填</span></label><input class="input" id="pe-character" type="text" value="${escapeAttr(person.character || "")}"></div>
+      <div class="field"><label for="pe-bio">简介</label><textarea class="textarea" id="pe-bio" rows="8">${escapeHtml(person.bio || "")}</textarea></div>
+      <div class="modal-actions">
+        <button class="button" type="button" data-action="close-modal">取消</button>
+        <button class="button primary" type="button" data-action="save-person-edit" data-label="${escapeAttr(label)}">保存</button>
+      </div>
+    `);
+  }
+
+  async function deletePerson(label) {
+    const key = String(label || "").trim();
+    if (!key) return;
+    const entry = state.route.name === "entry" ? state.entries.find((item) => item.id === state.route.id) : null;
+    if (entry) {
+      entry.people = (entry.people || []).filter((item) => item && item.label !== key);
+      entry.leadRole = removePersonFromText(entry.leadRole, key);
+      entry.supportRole = removePersonFromText(entry.supportRole, key);
+      entry.author = removePersonFromText(entry.author, key);
+      await DB.put(DB.STORES.entries, entry);
+      closeModal();
+      renderRoute();
+      showToast("已从这个条目移除", "success");
+      return;
+    }
+    const list = readPeopleList().filter((item) => item && item.label !== key);
+    writePeopleList(list);
+    ["#entry-lead-role", "#entry-support-role", "#entry-author"].forEach((selector) => {
+      const input = document.querySelector(selector);
+      if (input) input.value = removePersonFromText(input.value, key);
+    });
+    refreshPeopleEditor();
+    closeModal();
+    showToast("已移除，保存条目后生效", "success");
+  }
+
   function renderDetail(entry) {
     const category = CATEGORY_MAP[entry.category] || CATEGORY_MAP.movie;
+    state.currentPeople = Array.isArray(entry.people) ? entry.people : [];
     return `
       <div class="detail-wrap">
         <button class="button subtle" type="button" data-action="go-back">${icon("arrowLeft")} 返回</button>
         <section class="detail-hero">
-          <div class="detail-cover">${coverMarkup(entry, true)}</div>
+          <div class="detail-cover">${entry.coverImageId && state.assetsById.has(entry.coverImageId)
+            ? `<button class="cover-zoom" type="button" data-action="open-cover" data-id="${escapeAttr(entry.coverImageId)}" aria-label="查看或下载封面"><img src="${escapeAttr(assetUrl(entry.coverImageId))}" alt="${escapeAttr(entry.title || "封面图")}" loading="lazy"><span class="cover-zoom-hint">查看 / 下载</span></button>`
+            : coverMarkup(entry, true)}</div>
           <div class="detail-info">
             <div class="detail-title-row"><h1>${escapeHtml(entry.title || "未命名作品")}</h1>${entry.isCasual ? `<span class="detail-casual">消遣</span>` : ""}</div>
             <p class="detail-alias"><span>别名</span>${detailValue(entry.alias)}</p>
             <div class="rating-row">${renderStars(entry.rating)}<span class="rating-number">${Number(entry.rating || 0).toFixed(1)} / 5</span></div>
             <dl class="detail-facts">
-              <div class="detail-fact"><dt>作者</dt><dd>${detailLinkMarkup(entry.author, "open-author")}</dd></div>
+              <div class="detail-fact"><dt>作者</dt><dd>${state.currentPeople.length ? personChips(entry.author, state.currentPeople) : detailLinkMarkup(entry.author, "open-author")}</dd></div>
               <div class="detail-fact"><dt>国家 / 地区</dt><dd>${detailValue(entry.country)}</dd></div>
               <div class="detail-fact"><dt>发行时间</dt><dd>${detailDateValue(entry.releaseDate)}</dd></div>
               <div class="detail-fact"><dt>首次观看</dt><dd>${detailDateValue(entry.watchDate)}</dd></div>
@@ -1395,10 +1638,15 @@
           <h2>详细评价</h2>
           ${entry.leadRole || entry.supportRole ? `
             <dl class="detail-cast">
-              ${entry.leadRole ? `<div class="detail-fact"><dt>主角</dt><dd>${escapeHtml(entry.leadRole)}</dd></div>` : ""}
-              ${entry.supportRole ? `<div class="detail-fact"><dt>配角</dt><dd>${escapeHtml(entry.supportRole)}</dd></div>` : ""}
+              ${entry.leadRole ? `<div class="detail-fact"><dt>主角</dt><dd>${personChips(entry.leadRole, state.currentPeople)}</dd></div>` : ""}
+              ${entry.supportRole ? `<div class="detail-fact"><dt>配角</dt><dd>${personChips(entry.supportRole, state.currentPeople)}</dd></div>` : ""}
             </dl>` : ""}
           <div class="rich-content">${entry.detailHtml ? reviewHtmlForView(entry.detailHtml) : `<p style="color:var(--muted)">还没有写详细评价。</p>`}</div>
+          ${hasAnyDimScore(entry) || entry.detailHtml ? `
+            <div class="detail-hex">
+              <p class="detail-hex-hint">点文字查看对应段落</p>
+              ${hexChartMarkup(dimScoresOf(entry))}
+            </div>` : ""}
         </section>
         ${renderExcerptsSection(entry)}
       </div>
@@ -1451,7 +1699,10 @@
       <div class="form-shell">
         <div class="page-header">
           <div><p class="eyebrow">${isEdit ? "EDIT / ENTRY" : "NEW / ENTRY"}</p><h1>${isEdit ? "编辑条目" : "记录一部作品"}</h1><p>把标题、评分和此刻的感受留下来。</p></div>
-          <button class="button subtle" type="button" data-action="cancel-form">${icon("close")} 取消</button>
+          <div class="header-actions">
+            <button class="button subtle" type="button" data-action="open-search" aria-label="搜索并自动填入" title="搜索并自动填入">${icon("search")}</button>
+            <button class="button subtle" type="button" data-action="cancel-form">${icon("close")} 取消</button>
+          </div>
         </div>
         <form id="entry-form" class="form-card">
           <div class="form-grid">
@@ -1504,12 +1755,12 @@
             <div class="field full">
               <label>封面图 <span class="hint">可选，上传后会自动压缩</span></label>
               <div class="cover-upload">
-                <div class="cover-preview" id="cover-preview">${entry?.coverImageId && state.assetsById.has(entry.coverImageId) ? `<img src="${escapeAttr(assetUrl(entry.coverImageId))}" alt="封面预览">` : `<div class="placeholder">未上传</div>`}</div>
+                <div class="cover-preview" id="cover-preview">${entry?.coverImageId && state.assetsById.has(entry.coverImageId) ? `<img src="${escapeAttr(assetUrl(entry.coverImageId))}" alt="封面预览">` : (entry?.coverUrl ? `<img src="${escapeAttr(entry.coverUrl)}" alt="封面预览" referrerpolicy="no-referrer">` : `<div class="placeholder">未上传</div>`)}</div>
                 <div class="upload-copy">
                   <p>建议使用竖版封面，支持 JPG、PNG、WebP。</p>
                   <input class="file-input" id="cover-file" type="file" accept="image/*">
                   <button class="button" type="button" data-action="choose-cover">${icon("image")} 选择图片</button>
-                  ${entry?.coverImageId ? `<button class="button subtle" type="button" data-action="remove-cover">移除封面</button>` : ""}
+                  ${entry?.coverImageId || entry?.coverUrl ? `<button class="button subtle" type="button" data-action="remove-cover">移除封面</button>` : ""}
                 </div>
               </div>
             </div>
@@ -1522,25 +1773,51 @@
               <textarea class="textarea" id="entry-summary" maxlength="180" placeholder="用一句话记录它留给你的感觉">${escapeHtml(entry?.summary || draft?.summary || "")}</textarea>
             </div>
             <div class="field full">
-              <label for="detail-editor">详细评价 <span class="hint">支持文字、加粗、小标题、隔断和插入图片</span></label>
+              <label for="detail-editor">详细评价 <span class="hint">支持文字、加粗、小标题、隔断、分段落和插入图片</span></label>
+              <input type="hidden" id="entry-people" value="${escapeAttr(JSON.stringify(entry?.people || []))}">
               <div class="editor-cast">
                 <label for="entry-lead-role">主角 <span class="hint">选填</span></label>
-                <input class="input" id="entry-lead-role" type="text" maxlength="120" placeholder="例如：角色名，多个用逗号" value="${escapeAttr(entry?.leadRole || "")}">
+                <input class="input" id="entry-lead-role" type="text" maxlength="120" placeholder="例如：刘培强(吴京)，多个用逗号" value="${escapeAttr(entry?.leadRole || "")}">
                 <label for="entry-support-role">配角 <span class="hint">选填</span></label>
-                <input class="input" id="entry-support-role" type="text" maxlength="120" placeholder="例如：角色名，多个用逗号" value="${escapeAttr(entry?.supportRole || "")}">
+                <input class="input" id="entry-support-role" type="text" maxlength="120" placeholder="例如：刘培强(吴京)，多个用逗号" value="${escapeAttr(entry?.supportRole || "")}">
+                <div class="cast-preview" data-cast-preview="lead"></div>
+                <div class="cast-preview" data-cast-preview="support"></div>
               </div>
-              <div class="editor-toolbar">
-                <button type="button" data-editor-command="bold"><strong>B</strong></button>
-                <button type="button" data-editor-command="italic"><em>I</em></button>
-                <button type="button" data-editor-command="heading">小标题</button>
-                <button type="button" data-editor-command="divider">隔断</button>
-                <button type="button" data-action="insert-review-image">${icon("image")} 插入图片</button>
-                <input class="file-input" id="review-image-file" type="file" accept="image/*" multiple>
+              <div class="people-editor" id="people-editor">${peopleEditorMarkup(entry?.people || [])}</div>
+              <div class="editor-dock" id="editor-dock">
+                <div class="editor-section-menu" id="editor-section-menu" hidden>
+                  ${SECTION_SEQUENCE.map((id) => REVIEW_SECTION_MAP[id]).map((section) => `<button type="button" data-action="insert-section" data-sec="${section.id}">${section.emoji} ${escapeHtml(section.name)}</button>`).join("")}
+                  <button type="button" data-action="insert-section" data-sec="">正文</button>
+                </div>
+                <div class="editor-toolbar" id="editor-toolbar">
+                  <button type="button" data-editor-command="bold"><strong>B</strong></button>
+                  <button type="button" data-editor-command="italic"><em>I</em></button>
+                  <button type="button" data-editor-command="heading">小标题</button>
+                  <button type="button" data-editor-command="divider">隔断</button>
+                  <button type="button" data-action="toggle-section-menu">段落 ▾</button>
+                  <button type="button" data-action="insert-review-image">${icon("image")} 插入图片</button>
+                  <input class="file-input" id="review-image-file" type="file" accept="image/*" multiple>
+                  <button type="button" class="editor-save" data-action="save-entry-quick">${icon("save")} 保存</button>
+                </div>
               </div>
               <div class="editor" id="detail-editor" contenteditable="true" data-placeholder="写下完整感受……">${entry?.detailHtml ? reviewHtmlForView(entry.detailHtml) : ""}</div>
             </div>
+            <div class="field full">
+              <label>六维分布 <span class="hint">0–5，可填 0.1；对应详细评价里你已经分好的段落</span></label>
+              <div class="dim-editor" id="dim-editor">
+                <div class="dim-inputs">
+                  ${AXIS_SECTIONS.map((axis) => `
+                    <label class="dim-input-row">
+                      <span>${axis.emoji} ${escapeHtml(axis.name)}</span>
+                      <input class="input" type="number" min="0" max="5" step="0.1" inputmode="decimal" data-dim="${axis.id}" value="${(Number.isFinite(Number(entry?.dimScores?.[axis.id])) ? Number(entry.dimScores[axis.id]) : 0).toFixed(1)}">
+                    </label>`).join("")}
+                </div>
+                <div class="hex-inline" id="hex-inline-preview">${hexChartMarkup(dimScoresOf(entry), { compact: true })}</div>
+              </div>
+            </div>
           </div>
           <div class="form-actions"><button class="button subtle" type="button" data-action="cancel-form">取消</button><div class="form-actions-right"><button class="button primary" type="submit">${icon("save")} 保存条目</button></div></div>
+          <button class="save-fab" id="save-fab" type="button" data-action="save-entry-quick" aria-label="保存条目">${icon("save")}<span>保存</span></button>
         </form>
       </div>
     `;
@@ -1606,6 +1883,43 @@
             <div class="status-row"><span class="status-label">子分类</span><span class="status-value">${state.subcategories.length} 个</span></div>
           </section>
           <section class="settings-card">
+            <h2>搜索数据源</h2>
+            <p>新建条目时用哪个源搜索并自动填表。默认 NeoDB：中文、免 key、接口自带跨域许可，浏览器直连就行，不用代理。</p>
+            <div class="field">
+              <label for="search-source">数据源</label>
+              <select class="select" id="search-source">
+                ${Object.entries(SEARCH_SOURCES).map(([value, label]) => `<option value="${value}" ${searchSource() === value ? "selected" : ""}>${escapeHtml(label)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field">
+              <label for="neo-base">NeoDB 地址 <span class="hint">留空用内置镜像，一般不用填</span></label>
+              <input class="input" id="neo-base" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://neodb.fyi" value="${escapeAttr(state.neoBaseUrl)}">
+            </div>
+            <div class="field">
+              <label for="name-format">人名格式 <span class="hint">中日韩只用中文就选上面，Hollywood 想要英文名选下面</span></label>
+              <select class="select" id="name-format">
+                <option value="zh" ${state.nameFormat === "zh" ? "selected" : ""}>只中文（有中文名就只显示中文）</option>
+                <option value="zh-en" ${state.nameFormat === "zh-en" ? "selected" : ""}>中文(英文)，英文太长只取名字</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="bgm-base">Bangumi 代理地址 <span class="hint">留空就是直连，直连在浏览器里会被跨域拦</span></label>
+              <input class="input" id="bgm-base" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://cinebook-bgm.你的子域.workers.dev" value="${escapeAttr(state.bgmBaseUrl)}">
+            </div>
+            <div class="field">
+              <label for="tmdb-base">TMDB 代理地址 <span class="hint">只在上面的数据源选 TMDB 时用</span></label>
+              <input class="input" id="tmdb-base" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://cinebook-tmdb.你的子域.workers.dev" value="${escapeAttr(state.tmdbBaseUrl)}">
+            </div>
+            <p class="field-note">TMDB 的部署方法见包里的「TMDB代理部署说明.md」。用 Bangumi 的话这一栏留空即可。</p>
+            <div class="status-row"><span class="status-label">运行环境</span><span class="status-value">${escapeHtml(runtimeLabel())}</span></div>
+            <div class="status-row"><span class="status-label">版本</span><span class="status-value">${escapeHtml(APP_VERSION)}</span></div>
+            <div class="settings-actions">
+              <button class="button primary" type="button" data-action="save-search-source">${icon("check")} 保存</button>
+              <button class="button" type="button" data-action="test-search-source">测试连接</button>
+            </div>
+            <p class="field-note" id="search-test-status" data-kind=""></p>
+          </section>
+          <section class="settings-card">
             <h2>使用提示</h2>
             <p>Windows 与手机之间不需要实时同步：导出备份，把 .zip 文件放到 OneDrive / 网盘 / 数据线拷贝，再在另一台设备导入即可。</p>
             <button class="button" type="button" data-action="open-manual">${icon("folder")} 打开使用手册</button>
@@ -1615,7 +1929,795 @@
     `;
   }
 
+  /* ===== 搜索导入：Bangumi（默认）/ TMDB 代理 / 关闭 ===== */
+  const APP_VERSION = "v0.0.25";
+  const SEARCH_SOURCES = {
+    neodb: "NeoDB（中文，免代理）",
+    bangumi: "Bangumi（中文）",
+    tmdb: "TMDB 代理",
+    off: "关闭"
+  };
+  const NEO_MIRRORS = ["https://neodb.fyi", "https://film.upstairs.cn"];
+  const BGM_DIRECT = "https://api.bgm.tv";
+  const BGM_TYPE_LABELS = { 1: "书籍", 2: "动画", 3: "音乐", 4: "游戏", 6: "三次元" };
+
+  function searchSource() {
+    return SEARCH_SOURCES[state.searchSource] ? state.searchSource : "neodb";
+  }
+
+  function bgmBase() {
+    const proxy = String(state.bgmBaseUrl || "").trim().replace(/\/+$/, "");
+    return proxy || BGM_DIRECT;
+  }
+
+  function tmdbBaseUrl() {
+    return String(state.tmdbBaseUrl || "").trim().replace(/\/+$/, "");
+  }
+
+  /* 打包成 App（PakePlus / Tauri）时，Tauri 的 http 插件在原生层发请求，不受浏览器跨域限制 */
+  function nativeFetch() {
+    const tauri = window.__TAURI__ || window.__TAURI_INTERNALS__ || null;
+    const http = tauri?.http?.fetch || tauri?.httpFetch;
+    return typeof http === "function" ? http : null;
+  }
+
+  function runtimeLabel() {
+    if (nativeFetch()) return "App 模式（原生请求，可绕开跨域）";
+    return "浏览器模式（受跨域限制）";
+  }
+
+  /* 统一的 GET 请求：默认 8 秒超时；跨域被拦/断网这类错误重试也没用，直接失败 */
+  async function httpJson(url, options = {}) {
+    const { timeout = 8000, retries = 2, ...init } = options;
+    let lastError = new Error("网络请求失败");
+    for (let attempt = 1; attempt <= retries; attempt += 1) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeout);
+      let response = null;
+      try {
+        const native = nativeFetch();
+        response = native
+          ? await native(url, { method: init.method || "GET", headers: init.headers, body: init.body, connectTimeout: timeout, responseType: 1 })
+          : await fetch(url, { ...init, signal: controller.signal, cache: "no-store" });
+      } catch (error) {
+        window.clearTimeout(timer);
+        const aborted = error?.name === "AbortError";
+        lastError = new Error(aborted ? "请求超时" : "连不上：网络不通，或对方不允许跨域");
+        /* 跨域被拦是死路，再试多少次都一样，直接抛 */
+        if (!aborted) throw lastError;
+      }
+      if (response) {
+        window.clearTimeout(timer);
+        if (response.ok) {
+          const text = await response.text();
+          try {
+            return text ? JSON.parse(text) : {};
+          } catch (error) {
+            throw new Error("返回的不是 JSON");
+          }
+        }
+        if (response.status === 404) throw new Error("没有找到这条记录");
+        if (response.status === 401 || response.status === 403) throw new Error(`被拒绝（${response.status}）`);
+        if (response.status === 429) lastError = new Error("请求太频繁，等一下再搜");
+        else if (response.status >= 500) lastError = new Error(`对方服务器出错（${response.status}）`);
+        else throw new Error(`返回 ${response.status}`);
+      }
+      if (attempt < retries) await new Promise((resolve) => window.setTimeout(resolve, 500 * attempt));
+    }
+    throw lastError;
+  }
+
+  async function tmdbRequest(path, params = {}) {
+    const base = tmdbBaseUrl();
+    if (!base) throw new Error("还没有填代理地址，先到设置页填");
+    const url = new URL(`${base}${path}`);
+    Object.entries(params).forEach(([name, value]) => {
+      if (value !== undefined && value !== null && value !== "") url.searchParams.set(name, value);
+    });
+    return httpJson(url.toString());
+  }
+
+  function tmdbPosterUrl(path, size = "w200") {
+    const base = tmdbBaseUrl();
+    return path && base ? `${base}/img/${size}${path}` : "";
+  }
+
+  /* ---------- NeoDB（官方 API 自带跨域许可，浏览器可直连，免代理） ---------- */
+  const NEO_TYPE_KEEP = ["Movie", "TVSeason", "TVShow", "Book", "Edition"];
+  const NEO_AREA_LABELS = {
+    CN: "中国", HK: "中国香港", TW: "中国台湾", MO: "中国澳门",
+    US: "美国", JP: "日本", KR: "韩国", GB: "英国", FR: "法国", DE: "德国",
+    IT: "意大利", ES: "西班牙", RU: "俄罗斯", IN: "印度", TH: "泰国",
+    CA: "加拿大", AU: "澳大利亚", NZ: "新西兰", SE: "瑞典", DK: "丹麦",
+    NO: "挪威", NL: "荷兰", BE: "比利时", IE: "爱尔兰", PL: "波兰",
+    BR: "巴西", MX: "墨西哥", AR: "阿根廷", TR: "土耳其", IR: "伊朗",
+    SG: "新加坡", MY: "马来西亚", PH: "菲律宾", ID: "印度尼西亚", VN: "越南"
+  };
+
+  /* 书籍条目没有 area 字段，豆瓣同步过来的作者名里会带「[日本]」这种前缀，从中取国家 */
+  const NEO_AREA_BY_NAME = {
+    中国: "CN", 中国大陆: "CN", 中国香港: "HK", 中国台湾: "TW", 香港: "HK", 台湾: "TW", 澳门: "MO",
+    日本: "JP", 韩国: "KR", 朝鲜: "KP", 美国: "US", 英国: "GB", 法国: "FR", 德国: "DE",
+    意大利: "IT", 西班牙: "ES", 葡萄牙: "PT", 荷兰: "NL", 比利时: "BE", 瑞士: "CH", 奥地利: "AT",
+    瑞典: "SE", 挪威: "NO", 丹麦: "DK", 芬兰: "FI", 冰岛: "IS", 爱尔兰: "IE", 波兰: "PL",
+    捷克: "CZ", 匈牙利: "HU", 罗马尼亚: "RO", 俄罗斯: "RU", 乌克兰: "UA", 希腊: "GR",
+    土耳其: "TR", 以色列: "IL", 伊朗: "IR", 印度: "IN", 泰国: "TH", 越南: "VN",
+    新加坡: "SG", 马来西亚: "MY", 菲律宾: "PH", 印度尼西亚: "ID", 印尼: "ID",
+    加拿大: "CA", 墨西哥: "MX", 巴西: "BR", 阿根廷: "AR", 智利: "CL", 哥伦比亚: "CO",
+    秘鲁: "PE", 澳大利亚: "AU", 新西兰: "NZ", 南非: "ZA", 埃及: "EG", 尼日利亚: "NG"
+  };
+
+  function neoCountryFromNames(names) {
+    const list = Array.isArray(names) ? names : [names];
+    for (const raw of list) {
+      const hit = /[[【]\s*([^\]】]+?)\s*[\]】]/.exec(String(raw || ""));
+      if (!hit) continue;
+      const code = NEO_AREA_BY_NAME[hit[1].trim()];
+      if (code) return code;
+    }
+    return "";
+  }
+
+  function neoStripAreaPrefix(text) {
+    return String(text || "").replace(/^\s*[[【]\s*[^\]】]+?\s*[\]】]\s*/, "").trim();
+  }
+
+  function neoBases() {
+    const custom = String(state.neoBaseUrl || "").trim().replace(/\/+$/, "");
+    /* 留空就用内置镜像，按顺序试 */
+    return custom ? [custom] : NEO_MIRRORS.slice();
+  }
+
+  function neoImage(url) {
+    const text = String(url || "").trim();
+    if (!text) return "";
+    return text.replace(/^https:\/\/neodb\.social/i, state.neoBase || NEO_MIRRORS[0]);
+  }
+
+  function neoArea(code) {
+    const list = Array.isArray(code) ? code : [code];
+    return list
+      .map((item) => String(item || "").trim())
+      .filter(Boolean)
+      .map((item) => NEO_AREA_LABELS[item.toUpperCase()] || item)
+      .join("、");
+  }
+
+  /* 两字母地区码 → 国旗 emoji */
+  function neoFlag(code) {
+    const key = String(code || "").trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(key)) return "";
+    return key.replace(/[A-Z]/g, (letter) => String.fromCodePoint(127397 + letter.charCodeAt(0)));
+  }
+
+  function neoAreaFlags(code) {
+    const list = Array.isArray(code) ? code : [code];
+    const out = [];
+    list
+      .map((item) => String(item || "").trim().toUpperCase())
+      .filter(Boolean)
+      .forEach((key) => {
+        /* 台湾用文字，不用旗帜 */
+        if (key === "TW") {
+          if (!out.includes("中国台湾")) out.push("中国台湾");
+          return;
+        }
+        const flag = neoFlag(key) || NEO_AREA_LABELS[key] || key;
+        if (flag && !out.includes(flag)) out.push(flag);
+      });
+    return out.join(" ");
+  }
+
+  function neoHasChinese(text) {
+    return /[\u4e00-\u9fa5]/.test(String(text || ""));
+  }
+
+  function neoTitles(item) {
+    const list = [];
+    const push = (text) => {
+      const value = String(text || "").trim();
+      if (value && !list.includes(value)) list.push(value);
+    };
+    push(item.display_title);
+    push(item.title);
+    push(item.orig_title);
+    (item.localized_title || []).forEach((entry) => {
+      if (String(entry?.lang || "").toLowerCase().startsWith("zh")) push(entry.text);
+    });
+    return list;
+  }
+
+  function neoTitle(item) {
+    const list = neoTitles(item);
+    return list.find(neoHasChinese) || list[0] || "";
+  }
+
+  function neoAliases(item) {
+    const main = neoTitle(item);
+    const out = [];
+    const add = (text) => {
+      const value = String(text || "").trim();
+      if (!value || value === main || neoHasChinese(value) || out.includes(value)) return;
+      out.push(value);
+    };
+    (item.localized_title || [])
+      .filter((entry) => String(entry?.lang || "").toLowerCase().startsWith("en"))
+      .forEach((entry) => add(entry.text));
+    add(item.orig_title);
+    add(item.title);
+    return out.slice(0, 2).join(" / ");
+  }
+
+  function neoCategory(item, detail) {
+    const type = String(detail?.type || item?.type || "");
+    const genreText = (detail?.genre || item?.genre || []).map((g) => String(g).toLowerCase()).join(" ");
+    const tagText = (detail?.tags || item?.tags || []).map((g) => String(g).toLowerCase()).join(" ");
+    const genre = `${genreText} ${tagText}`;
+    if (type === "Book" || type === "Edition") return /comic|manga|画集|漫画|绘本|连环画/.test(genre) ? "comic" : "novel";
+    if (type === "TVSeason" || type === "TVShow") return /animation|anime|动画/.test(genre) ? "anime" : "series";
+    if (type === "Movie") return /animation|anime|动画/.test(genre) ? "anime" : "movie";
+    return "";
+  }
+
+  function neoTypeLabel(item) {
+    const map = { Movie: "电影", TVSeason: "剧集", TVShow: "剧集", Book: "书籍", Edition: "书籍" };
+    return map[String(item?.type || "")] || String(item?.type || "");
+  }
+
+  async function neoRequest(path) {
+    let lastError = new Error("连不上 NeoDB");
+    for (const base of neoBases()) {
+      try {
+        /* 不设 Accept-Language：浏览器会按系统语言自动带上，手动设会被浏览器判为非法请求头 */
+        const data = await httpJson(`${base}${path}`, { timeout: 9000, retries: 1 });
+        state.neoBase = base;
+        return { data, base };
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
+
+  async function neoSearch(query) {
+    const result = await neoRequest(`/api/catalog/search?query=${encodeURIComponent(query)}`);
+    const list = Array.isArray(result.data?.data) ? result.data.data : [];
+    state.neoBase = result.base;
+    return list
+      .filter((item) => NEO_TYPE_KEEP.includes(String(item.type || "")))
+      .slice(0, 20)
+      .map((item) => ({
+        id: `${item.type === "Edition" ? "book" : (item.category || "")}|${item.uuid || ""}`,
+        title: neoTitle(item),
+        alias: neoAliases(item),
+        label: neoTypeLabel(item),
+        year: String(item.year || "").slice(0, 4),
+        poster: neoImage(item.cover_image_url),
+        score: Number(item.rating || 0)
+      }));
+  }
+
+  const neoPersonCache = new Map();
+
+  function neoPickName(list, langPrefix) {
+    const items = Array.isArray(list) ? list : [];
+    const hit = items.find((item) => String(item?.lang || "").toLowerCase().startsWith(String(langPrefix || "").toLowerCase()));
+    return String(hit?.text || "").trim();
+  }
+
+  function neoPickLocalized(list, langs) {
+    const items = Array.isArray(list) ? list : [];
+    for (const lang of langs) {
+      const hit = items.find((item) => String(item?.lang || "").toLowerCase().startsWith(String(lang).toLowerCase()));
+      if (hit && String(hit.text || "").trim()) return String(hit.text).trim();
+    }
+    return "";
+  }
+
+  function neoShortEn(text) {
+    const value = String(text || "").trim();
+    if (!value) return "";
+    /* 太长的英文名只保留第一段（名字），避免一长串占满整行 */
+    return value.length > 24 ? value.split(/\s+/)[0] : value;
+  }
+
+  async function neoPersonInfo(credit) {
+    const rawName = neoStripAreaPrefix(credit?.name || "");
+    const url = String(credit?.person_url || "");
+    let zh = neoHasChinese(rawName) ? rawName : "";
+    let en = neoHasChinese(rawName) ? "" : rawName;
+    let avatar = "";
+    let bio = "";
+    let birth = "";
+    let death = "";
+    if (url) {
+      try {
+        if (!neoPersonCache.has(url)) {
+          const result = await neoRequest(url);
+          const data = result.data || {};
+          const zhName =
+            neoPickName(data.localized_name, "zh-cn") ||
+            neoPickName(data.localized_name, "zh-hans") ||
+            neoPickName(data.localized_name, "zh") ||
+            (neoHasChinese(data.display_name) ? data.display_name : "");
+          const enName =
+            neoPickName(data.localized_name, "en") ||
+            (neoHasChinese(data.display_name) ? "" : data.display_name);
+          const bioPick = neoPickLocalized(data.localized_bio, ["zh-cn", "zh-hans", "zh", "zh-tw", "zh-hk", "en"]);
+          neoPersonCache.set(url, {
+            zh: String(zhName || "").trim(),
+            en: String(enName || "").trim(),
+            avatar: String(data.cover_image_url || "").trim(),
+            bio: String(bioPick || data.bio || "").trim(),
+            birth: String(data.birth_date || "").trim(),
+            death: String(data.death_date || "").trim()
+          });
+        }
+        const cached = neoPersonCache.get(url);
+        if (cached) {
+          zh = cached.zh || zh;
+          en = cached.en || en;
+          avatar = cached.avatar || "";
+          bio = cached.bio || "";
+          birth = cached.birth || "";
+          death = cached.death || "";
+        }
+      } catch (error) {
+        /* 拿不到就只用原名 */
+      }
+    }
+    /* 人名格式：只中文 / 中文(英文)；英文过长只取第一段 */
+    let display = zh || neoShortEn(en) || rawName;
+    if (state.nameFormat === "zh-en" && zh && en) display = `${zh}(${neoShortEn(en)})`;
+    const character = String(credit?.character_name || "").trim();
+    const label = character ? `${character}(${display})` : display;
+    const original = String(en || "").trim();
+    return {
+      label,
+      person: {
+        label,
+        name: display,
+        original: original && original !== display ? original : "",
+        avatar: neoImage(avatar),
+        bio: bio.length > 900 ? `${bio.slice(0, 900)}…` : bio,
+        character,
+        birth,
+        death
+      }
+    };
+  }
+
+  async function neoPeopleList(credits, roles, limit) {
+    const picked = credits.filter((item) => roles.includes(String(item.role || ""))).slice(0, limit);
+    const infos = await Promise.all(picked.map((item) => neoPersonInfo(item)));
+    const labels = [];
+    const people = [];
+    infos.forEach((info) => {
+      if (!info || !info.label) return;
+      if (!labels.includes(info.label)) labels.push(info.label);
+      if (info.person && !people.some((item) => item.label === info.person.label)) people.push(info.person);
+    });
+    return { labels, people };
+  }
+
+  async function neoImport(id, button) {
+    const [category, uuid] = String(id).split("|");
+    if (!category || !uuid) return;
+    const original = button?.textContent || "导入";
+    if (button) { button.disabled = true; button.textContent = "导入中…"; }
+    try {
+      let detail = null;
+      try {
+        const result = await neoRequest(`/api/${category}/${uuid}`);
+        detail = result.data || null;
+        state.neoBase = result.base;
+      } catch (error) {
+        detail = null;
+      }
+      if (!detail) throw new Error("拿不到详情，稍后再试");
+      const credits = Array.isArray(detail.credits) ? detail.credits : [];
+      let areaCodes = detail.area || detail.origin_country || [];
+      /* 书籍没有 area：从作者名的「[日本]」前缀里认，再退到作者数组本身 */
+      if (!areaCodes.length) {
+        const creditNames = credits.map((item) => item.name).filter(Boolean);
+        const guess =
+          neoCountryFromNames(creditNames) ||
+          neoCountryFromNames(Array.isArray(detail.author) ? detail.author : []);
+        if (guess) areaCodes = [guess];
+        else {
+          const publisher = String(detail.pub_house || detail.publisher || "");
+          const langs = (Array.isArray(detail.language) ? detail.language : [detail.language]).join(" ").toLowerCase();
+          if (/出版社|出版公司|书局|出版集团/.test(publisher) && langs.includes("zh")) areaCodes = ["CN"];
+        }
+      }
+      /* 国家统一用国旗 emoji；缺码的国家仍回退中文名 */
+      const area = neoAreaFlags(areaCodes) || neoArea(areaCodes);
+      const isBook = ["Book", "Edition", "book"].includes(String(detail.type || category));
+      const authorRoles = isBook ? ["author", "playwright"] : ["director", "playwright"];
+      let authorInfo = await neoPeopleList(credits, authorRoles, 3);
+      if (!authorInfo.labels.length && Array.isArray(detail.author) && detail.author.length) {
+        const names = detail.author.map((name) => neoStripAreaPrefix(name)).filter(Boolean).slice(0, 3);
+        authorInfo = {
+          labels: names,
+          people: names.map((name) => ({ label: name, name, original: "", avatar: "", bio: "", character: "", birth: "", death: "" }))
+        };
+      }
+      const actorCredits = credits.filter((item) => String(item.role || "") === "actor");
+      const leadInfo = await neoPeopleList(actorCredits.slice(0, 4), ["actor"], 4);
+      const supportInfo = await neoPeopleList(actorCredits.slice(4, 8), ["actor"], 4);
+      const people = [];
+      [authorInfo, leadInfo, supportInfo].forEach((group) => {
+        group.people.forEach((person) => {
+          if (people.length < 12 && !people.some((item) => item.label === person.label)) people.push(person);
+        });
+      });
+      const filled = await applyEntryDataToForm({
+        category: neoCategory({ type: detail?.type || (category === "book" ? "Edition" : category) }, detail) || (category === "book" ? "novel" : "movie"),
+        title: neoTitle(detail),
+        alias: neoAliases(detail),
+        author: authorInfo.labels.join(", "),
+        country: area,
+        date: String(detail.release_date || detail.opening_date || detail.pub_year || detail.year || "").trim(),
+        leadRole: leadInfo.labels.join(", "),
+        supportRole: supportInfo.labels.join(", "),
+        posterUrl: neoImage(detail.cover_image_url)
+      });
+      if (people.length) {
+        writePeopleList(people);
+        refreshPeopleEditor();
+      }
+      if (!filled) { closeModal(); return; }
+      closeModal();
+      showToast("已填入表单，检查后保存", "success");
+    } catch (error) {
+      showToast(error.message || "导入失败", "error");
+    } finally {
+      if (button) { button.disabled = false; button.textContent = original; }
+    }
+  }
+
+  /* ---------- Bangumi ---------- */
+  function bgmImage(item, size = "small") {
+    const images = item?.images || {};
+    return images[size] || images.common || images.medium || images.large || images.grid || "";
+  }
+
+  function bgmTitle(item) {
+    return String(item?.name_cn || item?.name || "").trim();
+  }
+
+  function bgmAlias(item) {
+    const name = String(item?.name || "").trim();
+    return name && name !== bgmTitle(item) ? name : "";
+  }
+
+  function bgmDate(item) {
+    return String(item?.date || item?.air_date || "").trim();
+  }
+
+  function bgmInfobox(subject, keys) {
+    const list = Array.isArray(subject?.infobox) ? subject.infobox : [];
+    for (const key of keys) {
+      const row = list.find((item) => String(item.key || "").trim() === key);
+      if (!row) continue;
+      const raw = row.value;
+      const values = Array.isArray(raw) ? raw : [raw];
+      const text = values
+        .map((entry) => (entry && typeof entry === "object" ? String(entry.v || entry.k || "").trim() : String(entry || "").trim()))
+        .filter(Boolean)
+        .join("、");
+      if (text) return text;
+    }
+    return "";
+  }
+
+  function bgmCategory(subject) {
+    const type = Number(subject?.type);
+    const tags = (subject?.tags || []).map((tag) => tag.name || "").join(" ");
+    const info = bgmInfobox(subject, ["放送类型", "类型", "平台", "出版社", "国家/地区"]);
+    const blob = `${tags} ${info}`;
+    if (type === 2) return "anime";
+    if (type === 1) return /漫画|画集|画册|comic|manga/i.test(blob) ? "comic" : "novel";
+    if (type === 6) return /电视剧|连续剧|日剧|美剧|韩剧|英剧|剧集|网络剧|\bTV\b/i.test(blob) ? "series" : "movie";
+    return "movie";
+  }
+
+  async function bgmSearch(query) {
+    let items = [];
+    let lastError = null;
+    try {
+      /* v0 搜索：一次拿全部类型（POST，可能被跨域预检拦下） */
+      const payload = await httpJson(`${bgmBase()}/v0/search/subjects?limit=12&offset=0`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        timeout: 6000,
+        retries: 1,
+        body: JSON.stringify({ keyword: query, filter: { type: [1, 2, 6] } })
+      });
+      if (Array.isArray(payload?.data)) items = payload.data;
+    } catch (error) {
+      lastError = error;
+    }
+    if (!items.length) {
+      /* 退回旧的 GET 搜索（简单请求，不会被预检拦），先只查一个类型探路 */
+      for (const type of [2, 6, 1]) {
+        try {
+          const data = await httpJson(`${bgmBase()}/search/subject/${encodeURIComponent(query)}?type=${type}&responseGroup=small&max_results=8`, { retries: 1 });
+          (data?.list || []).forEach((item) => items.push(item));
+        } catch (error) {
+          lastError = error;
+          /* 连不上就不要再试另外两个类型，否则会空转一分钟 */
+          if (/连不上|超时/.test(error.message || "")) break;
+        }
+      }
+      if (!items.length && lastError) throw lastError;
+    }
+    const seen = new Set();
+    return items
+      .filter((item) => [1, 2, 6].includes(Number(item.type)))
+      .filter((item) => {
+        if (seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      })
+      .slice(0, 20)
+      .map((item) => ({
+        id: item.id,
+        title: bgmTitle(item),
+        alias: bgmAlias(item),
+        label: BGM_TYPE_LABELS[Number(item.type)] || "",
+        year: bgmDate(item).slice(0, 4),
+        poster: bgmImage(item),
+        score: Number(item.score || item.rating?.score || 0)
+      }));
+  }
+
+  async function bgmImport(id, button) {
+    const originalText = button?.textContent || "导入";
+    if (button) { button.disabled = true; button.textContent = "导入中…"; }
+    try {
+      const subject = await httpJson(`${bgmBase()}/v0/subjects/${id}`);
+      const category = bgmCategory(subject);
+      const authorKeys = category === "movie" || category === "series"
+        ? ["导演", "编剧"]
+        : category === "anime" ? ["动画制作", "原作"] : ["作者", "原作", "出版社"];
+      let characters = [];
+      try {
+        const data = await httpJson(`${bgmBase()}/v0/subjects/${id}/characters`);
+        if (Array.isArray(data)) characters = data;
+      } catch (error) {
+        characters = [];
+      }
+      const lead = characters.filter((person) => /主角/.test(String(person.relation || ""))).map((person) => String(person.name || "").trim()).filter(Boolean);
+      const support = characters.filter((person) => /配角|客串/.test(String(person.relation || ""))).map((person) => String(person.name || "").trim()).filter(Boolean);
+      const actors = bgmInfobox(subject, ["主演"]);
+      const filled = await applyEntryDataToForm({
+        category,
+        title: bgmTitle(subject),
+        alias: bgmAlias(subject),
+        author: bgmInfobox(subject, authorKeys) || bgmInfobox(subject, ["原作", "作者", "动画制作", "出版社"]),
+        country: bgmInfobox(subject, ["国家/地区", "国家", "地区", "制片国家/地区"]),
+        date: bgmDate(subject),
+        leadRole: lead.length ? lead.slice(0, 4).join("、") : actors,
+        supportRole: support.length ? support.slice(0, 6).join("、") : "",
+        posterUrl: bgmImage(subject, "large") || bgmImage(subject, "common")
+      });
+      if (!filled) { closeModal(); return; }
+      closeModal();
+      showToast("已填入表单，检查后保存", "success");
+    } catch (error) {
+      showToast(error.message || "导入失败", "error");
+      if (button) { button.disabled = false; button.textContent = originalText; }
+    }
+  }
+
+  /* ---------- 搜索弹窗 ---------- */
+  function searchResultMarkup(item) {
+    const meta = [item.label, item.year, item.score ? Number(item.score).toFixed(1) : ""].filter(Boolean).join(" · ");
+    return `
+      <div class="tmdb-result">
+        <div class="tmdb-poster">${item.poster ? `<img src="${escapeAttr(item.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span>无封面</span>`}</div>
+        <div class="tmdb-info">
+          <strong>${escapeHtml(item.title || "（无标题）")}</strong>
+          <p class="tmdb-meta">${escapeHtml(meta)}</p>
+          ${item.alias ? `<p class="tmdb-sub">${escapeHtml(item.alias)}</p>` : ""}
+          <button class="button primary" type="button" data-action="search-import" data-id="${escapeAttr(String(item.id))}">导入</button>
+        </div>
+      </div>`;
+  }
+
+  function openSearchModal() {
+    state.searchResults = [];
+    const source = searchSource();
+    const hint = source === "off"
+      ? "搜索已关闭，用下面的「手动添加」。"
+      : source === "tmdb" && !tmdbBaseUrl()
+        ? "还没有填 TMDB 代理地址，先到设置页填；或直接用手动添加。"
+        : "搜到之后点「导入」，会填进当前表单，检查后可再改。";
+    openModal(`
+      <h2>搜索导入</h2>
+      <div class="tmdb-search-row">
+        <input class="input" id="search-query" type="search" autocomplete="off" placeholder="${source === "bangumi" ? "中文名或原名都可以" : "片名 / 剧名"}">
+        <button class="button primary" type="button" data-action="search-run">搜索</button>
+      </div>
+      <div class="tmdb-results" id="search-results"><p class="detail-empty">${escapeHtml(hint)}</p></div>
+      <div class="modal-actions">
+        <button class="button" type="button" data-action="close-modal">关闭</button>
+      </div>
+    `);
+    const input = document.querySelector("#search-query");
+    input?.focus();
+    input?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        searchRun();
+      }
+    });
+  }
+
+  async function searchRun() {
+    const query = String(document.querySelector("#search-query")?.value || "").trim();
+    const box = document.querySelector("#search-results");
+    if (!query || !box) return;
+    const source = searchSource();
+    if (source === "off") {
+      box.innerHTML = `<p class="detail-empty">搜索已关闭，用「手动添加」。</p>`;
+      return;
+    }
+    if (source === "tmdb" && !tmdbBaseUrl()) {
+      box.innerHTML = `<p class="detail-empty">还没有填 TMDB 代理地址，先到设置页填。</p>`;
+      return;
+    }
+    const startedAt = Date.now();
+    box.innerHTML = `<p class="detail-empty">搜索中…<span id="search-tick">0 秒</span></p>`;
+    const ticker = window.setInterval(() => {
+      const tick = document.querySelector("#search-tick");
+      if (tick) tick.textContent = `${Math.round((Date.now() - startedAt) / 1000)} 秒`;
+    }, 500);
+    try {
+      if (source === "neodb") {
+        state.searchResults = await neoSearch(query);
+      } else if (source === "bangumi") {
+        state.searchResults = await bgmSearch(query);
+      } else {
+        const data = await tmdbRequest("/search", { q: query });
+        state.searchResults = (data.results || []).map((item) => ({
+          id: item.id,
+          title: item.title || "",
+          alias: item.original_title && item.original_title !== item.title ? item.original_title : "",
+          label: item.media_type === "tv" ? "剧集" : "电影",
+          year: String(item.date || "").slice(0, 4),
+          poster: tmdbPosterUrl(item.poster_path),
+          score: Number(item.vote_average || 0),
+          posterPath: item.poster_path || "",
+          mediaType: item.media_type || "movie",
+          date: item.date || ""
+        }));
+      }
+    } catch (error) {
+      window.clearInterval(ticker);
+      state.searchResults = [];
+      box.innerHTML = `<p class="detail-empty">${escapeHtml(error.message || "搜索失败")}</p>`;
+      return;
+    }
+    window.clearInterval(ticker);
+    box.innerHTML = state.searchResults.length
+      ? state.searchResults.map(searchResultMarkup).join("")
+      : `<p class="detail-empty">暂无结果</p>`;
+  }
+
+  async function searchImport(id, button) {
+    const item = state.searchResults.find((candidate) => String(candidate.id) === String(id));
+    if (!item) return;
+    if (searchSource() === "neodb") {
+      await neoImport(item.id, button);
+      return;
+    }
+    if (searchSource() === "bangumi") {
+      await bgmImport(item.id, button);
+      return;
+    }
+    const originalText = button?.textContent || "导入";
+    if (button) { button.disabled = true; button.textContent = "导入中…"; }
+    try {
+      const isMovie = item.mediaType !== "tv";
+      const detail = await tmdbRequest(isMovie ? `/movie/${item.id}` : `/tv/${item.id}`, isMovie ? { credits: "1" } : {});
+      const posterPath = detail.poster_path || item.posterPath || "";
+      const filled = await applyEntryDataToForm({
+        category: isMovie ? "movie" : "series",
+        title: detail.title || item.title,
+        alias: detail.original_title || item.alias || "",
+        author: (detail.directors || []).join(" / "),
+        country: (detail.countries || []).join(" / "),
+        date: detail.date || item.date || "",
+        posterUrl: posterPath ? tmdbPosterUrl(posterPath, "w500") : ""
+      });
+      if (!filled) { closeModal(); return; }
+      closeModal();
+      showToast("已填入表单，检查后保存", "success");
+    } catch (error) {
+      showToast(error.message || "导入失败", "error");
+      if (button) { button.disabled = false; button.textContent = originalText; }
+    }
+  }
+
+  function sectionHeadHtml(sectionId) {
+    const section = REVIEW_SECTION_MAP[sectionId];
+    return section ? `<span class="rv-head" contenteditable="false">${section.emoji}<span class="rv-name">${escapeHtml(section.name)}</span></span>&nbsp;&nbsp;` : "";
+  }
+
+  async function setCoverFromUrl(form, url) {
+    if (!url) return false;
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error("cover");
+      const blob = await response.blob();
+      if (!blob.type.startsWith("image/")) throw new Error("cover");
+      const asset = await prepareImageAsset(new File([blob], "cover", { type: blob.type }), 1400);
+      form.dataset.coverAssetId = asset.id;
+      delete form.dataset.coverUrl;
+      delete form.dataset.removeCover;
+      const preview = document.querySelector("#cover-preview");
+      if (preview) preview.innerHTML = `<img src="${escapeAttr(assetUrl(asset.id))}" alt="封面预览">`;
+      return true;
+    } catch (error) {
+      /* 对方不给 CORS 时存不进本地库，那就先按在线封面用，显示不受影响 */
+      form.dataset.coverUrl = url;
+      delete form.dataset.coverAssetId;
+      delete form.dataset.removeCover;
+      const preview = document.querySelector("#cover-preview");
+      if (preview) preview.innerHTML = `<img src="${escapeAttr(url)}" alt="封面预览" referrerpolicy="no-referrer">`;
+      showToast("封面用了在线地址（离线时不显示，可手动换成本地图）");
+      return false;
+    }
+  }
+
+  /* 把整理好的数据填进当前表单（搜索导入与手动添加共用） */
+  async function applyEntryDataToForm(data) {
+    const form = document.querySelector("#entry-form");
+    if (!form) return false;
+    const targetCategory = CATEGORY_MAP[data.category] ? data.category : (data.mediaType === "tv" ? "series" : "movie");
+    const categorySelect = document.querySelector("#entry-category");
+    if (categorySelect && categorySelect.tagName === "SELECT" && categorySelect.value !== targetCategory) {
+      categorySelect.value = targetCategory;
+      categorySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    const setValue = (selector, value) => {
+      const element = document.querySelector(selector);
+      if (element && value) element.value = value;
+    };
+    setValue("#entry-title", data.title);
+    setValue("#entry-alias", data.alias);
+    setValue("#entry-author", data.author);
+    setValue("#entry-country", data.country);
+    setValue("#entry-lead-role", data.leadRole);
+    setValue("#entry-support-role", data.supportRole);
+    const peopleInput = document.querySelector("#entry-people");
+    if (peopleInput) peopleInput.value = Array.isArray(data.people) && data.people.length ? JSON.stringify(data.people) : "";
+    if (data.overview) {
+      setValue("#entry-summary", String(data.overview).slice(0, 180));
+      const editor = document.querySelector("#detail-editor");
+      if (editor && !editor.textContent.replace(/\u00a0/g, " ").trim()) {
+        editor.innerHTML = `<p data-sec="summary">${sectionHeadHtml("summary")}${escapeHtml(String(data.overview).slice(0, 400))}</p>`;
+      }
+    }
+    if (data.date) {
+      const releaseInput = document.querySelector("#entry-release-value");
+      if (releaseInput) {
+        releaseInput.value = data.date;
+        refreshDateField("entry-release");
+      }
+    }
+    if (data.posterUrl) await setCoverFromUrl(form, data.posterUrl);
+    return true;
+  }
+
   function renderRoute() {
+    installDragSort();
+    if (!window.__cbRangeBound) {
+      window.__cbRangeBound = true;
+      document.addEventListener("selectionchange", rememberEditorRange);
+    }
     state.route = parseRoute();
     const app = document.querySelector("#app");
     if (!app) return;
@@ -1703,6 +2805,14 @@
   }
 
   function bindEntryForm(form) {
+    const peopleInput = document.querySelector("#entry-people");
+    if (peopleInput) {
+      state.currentPeople = readPeopleList();
+      refreshCastPreview();
+      ["#entry-lead-role", "#entry-support-role"].forEach((selector) => {
+        document.querySelector(selector)?.addEventListener("input", refreshCastPreview);
+      });
+    }
     const categorySelect = document.querySelector("#entry-category");
     const coverInput = document.querySelector("#cover-file");
     const reviewInput = document.querySelector("#review-image-file");
@@ -1743,6 +2853,7 @@
       const preview = document.querySelector("#cover-preview");
       if (preview) preview.innerHTML = `<div class="placeholder">未上传</div>`;
       form.dataset.removeCover = "1";
+      form.dataset.coverUrl = "";
       delete form.dataset.coverAssetId;
       document.querySelector("[data-action='remove-cover']")?.remove();
     });
@@ -1803,6 +2914,7 @@
     });
 
     document.querySelectorAll("[data-editor-command]").forEach((button) => {
+      button.addEventListener("mousedown", (event) => event.preventDefault());
       button.addEventListener("click", () => {
         editor?.focus();
         const command = button.dataset.editorCommand;
@@ -1812,6 +2924,46 @@
         syncEditorToolbar();
       });
     });
+
+    /* 段落下拉 + 插入 */
+    const sectionMenu = document.querySelector("#editor-section-menu");
+    document.querySelector("[data-action='toggle-section-menu']")?.addEventListener("mousedown", (event) => event.preventDefault());
+    document.querySelector("[data-action='toggle-section-menu']")?.addEventListener("click", () => {
+      if (!sectionMenu) return;
+      sectionMenu.hidden = !sectionMenu.hidden;
+      updateEditorDock();
+    });
+    sectionMenu?.querySelectorAll("[data-action='insert-section']").forEach((button) => {
+      button.addEventListener("mousedown", (event) => event.preventDefault());
+      button.addEventListener("click", () => {
+        editor?.focus();
+        insertSectionBlock(editor, button.dataset.sec || "");
+        sectionMenu.hidden = true;
+        syncEditorToolbar();
+        updateEditorDock();
+      });
+    });
+
+    /* 六维数值联动 */
+    const dimEditor = document.querySelector("#dim-editor");
+    dimEditor?.addEventListener("input", () => {
+      const preview = document.querySelector("#hex-inline-preview");
+      if (preview) preview.innerHTML = hexChartMarkup(readDimScoresFromForm(), { compact: true });
+    });
+
+    /* 键盘上方浮动工具条 */
+    if (!window.__cbDockBound) {
+      window.__cbDockBound = true;
+      window.visualViewport?.addEventListener("resize", updateEditorDock);
+      window.visualViewport?.addEventListener("scroll", updateEditorDock);
+      window.addEventListener("orientationchange", () => window.setTimeout(updateEditorDock, 200));
+    }
+    editor?.addEventListener("pointerdown", () => {
+      const menu = document.querySelector("#editor-section-menu");
+      if (menu) menu.hidden = true;
+    });
+    editor?.addEventListener("focus", updateEditorDock);
+    editor?.addEventListener("blur", () => window.setTimeout(updateEditorDock, 120));
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -2005,6 +3157,283 @@
     });
   }
 
+  /* ===== 六维分布图 ===== */
+  function hexPoint(angleDeg, radius) {
+    const rad = (angleDeg * Math.PI) / 180;
+    return [160 + radius * Math.cos(rad), 150 + radius * Math.sin(rad)];
+  }
+
+  function dimScoresOf(entry) {
+    return normalizeDimScores(entry?.dimScores);
+  }
+
+  function hasAnyDimScore(entry) {
+    const scores = dimScoresOf(entry);
+    return AXIS_SECTIONS.some((axis) => scores[axis.id] > 0);
+  }
+
+  function hexChartMarkup(scores, options = {}) {
+    const compact = options.compact === true;
+    const values = normalizeDimScores(scores);
+    const radius = 104;
+    const rings = [1, 2, 3, 4, 5].map((step) => {
+      const points = AXIS_SECTIONS.map((axis) => hexPoint(axis.angle, (radius * step) / 5).map((n) => n.toFixed(1)).join(",")).join(" ");
+      return `<polygon class="hex-ring" points="${points}"></polygon>`;
+    }).join("");
+    const spokes = AXIS_SECTIONS.map((axis) => {
+      const [x, y] = hexPoint(axis.angle, radius);
+      return `<line class="hex-spoke" x1="160" y1="150" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}"></line>`;
+    }).join("");
+    const crosses = [0, 1, 2].map((index) => {
+      const [x1, y1] = hexPoint(AXIS_SECTIONS[index].angle, radius);
+      const [x2, y2] = hexPoint(AXIS_SECTIONS[index + 3].angle, radius);
+      return `<line class="hex-cross" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}"></line>`;
+    }).join("");
+    const shape = AXIS_SECTIONS.map((axis) => {
+      const [x, y] = hexPoint(axis.angle, (radius * values[axis.id]) / 5);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    const dots = AXIS_SECTIONS.map((axis) => {
+      const [x, y] = hexPoint(axis.angle, (radius * values[axis.id]) / 5);
+      return `<circle class="hex-dot" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.6"></circle>`;
+    }).join("");
+    const labels = AXIS_SECTIONS.map((axis) => {
+      const [x, y] = hexPoint(axis.angle, radius * 1.3);
+      return `<button class="hex-label" type="button" data-action="hex-label" data-sec="${axis.id}" style="left:${((x / 320) * 100).toFixed(2)}%;top:${((y / 300) * 100).toFixed(2)}%">${escapeHtml(axis.name)}<small>${values[axis.id].toFixed(1)}</small></button>`;
+    }).join("");
+    return `
+      <div class="hex-wrap${compact ? " compact" : ""}">
+        <svg class="hex-svg" viewBox="0 0 320 300" role="img" aria-label="六维分布图">
+          ${rings}${spokes}${crosses}
+          <polygon class="hex-shape" points="${shape}"></polygon>
+          ${dots}
+        </svg>
+        ${labels}
+      </div>
+    `;
+  }
+
+  function readDimScoresFromForm() {
+    const scores = {};
+    AXIS_SECTIONS.forEach((axis) => {
+      const input = document.querySelector(`[data-dim="${axis.id}"]`);
+      const value = Number(input?.value);
+      scores[axis.id] = Number.isFinite(value) ? Math.round(clamp(value, 0, 5) * 10) / 10 : 0;
+    });
+    return scores;
+  }
+
+  /* ===== 结构化段落：梗概 / 剧情 / ... / 缺陷 ===== */
+  function sectionText(html, sectionId) {
+    if (!html) return "";
+    const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+    const blocks = Array.from(doc.body.children);
+    let active = false;
+    const lines = [];
+    blocks.forEach((block) => {
+      const mark = block.getAttribute("data-sec");
+      if (mark) active = mark === sectionId;
+      if (!active) return;
+      if (block.tagName === "HR") return;
+      const clone = block.cloneNode(true);
+      clone.querySelectorAll(".rv-head").forEach((head) => head.remove());
+      const text = clone.textContent.replace(/[ \t]+/g, " ").replace(/\n{2,}/g, "\n").trim();
+      if (text) lines.push(text);
+    });
+    return lines.join("\n");
+  }
+
+  function sectionHeadNode(section) {
+    const head = document.createElement("span");
+    head.className = "rv-head";
+    head.setAttribute("contenteditable", "false");
+    head.appendChild(document.createTextNode(section.emoji));
+    const name = document.createElement("span");
+    name.className = "rv-name";
+    name.textContent = section.name;
+    head.appendChild(name);
+    return head;
+  }
+
+  let editorSavedRange = null;
+
+  function rememberEditorRange() {
+    const editor = document.querySelector("#detail-editor");
+    if (!editor) return;
+    const selection = window.getSelection();
+    if (!selection.rangeCount) return;
+    const range = selection.getRangeAt(0);
+    if (editor.contains(range.startContainer) && editor.contains(range.endContainer)) editorSavedRange = range.cloneRange();
+  }
+
+  /* 光标被工具条抢走时，还原到上次在编辑器里的位置 */
+  function restoreEditorRange(editor) {
+    if (!editor) return null;
+    const selection = window.getSelection();
+    if (selection.rangeCount && editor.contains(selection.getRangeAt(0).startContainer)) return selection.getRangeAt(0);
+    if (editorSavedRange && editor.contains(editorSavedRange.startContainer)) {
+      editor.focus({ preventScroll: true });
+      selection.removeAllRanges();
+      selection.addRange(editorSavedRange);
+      return editorSavedRange;
+    }
+    return null;
+  }
+
+  /* 详细评价的固定段落顺序 */
+  const SECTION_SEQUENCE = ["summary", "plot", "pacing", "visual", "character", "emotion", "complete", "flaw"];
+  const SECTION_ORDER = Object.fromEntries(SECTION_SEQUENCE.map((id, index) => [id, index]));
+
+  function sectionBlockOf(node) {
+    if (!node) return "";
+    const holder = node.nodeType === 1 ? node : node.parentElement;
+    const block = holder?.closest?.("[data-sec]") || holder?.closest?.("p,div,li");
+    if (!block) return "";
+    if (block.getAttribute("data-sec")) return block.getAttribute("data-sec");
+    /* 属性丢了也不要紧，靠段落头的文字认 */
+    const head = block.querySelector(".rv-head .rv-name");
+    const name = String(head?.textContent || "").trim();
+    const hit = REVIEW_SECTIONS.find((item) => item.name === name);
+    return hit ? hit.id : "";
+  }
+
+  /* 把段落放到它该在的位置：梗概→剧情→节奏→画面→人物→情绪→完整→缺陷 */
+  function placeSectionBlock(editor, block, sectionId) {
+    if (!editor || !block || block.parentNode !== editor) return;
+    const order = SECTION_ORDER[sectionId];
+    if (order == null) return;
+    const siblingOrder = (el) => {
+      const id = el.getAttribute("data-sec");
+      const value = id == null ? null : SECTION_ORDER[id];
+      return value == null ? null : value;
+    };
+    const siblings = Array.prototype.filter.call(editor.children, (el) => el !== block);
+    /* 先找「排在我后面」的第一个段落，插到它前面 */
+    const later = siblings.find((el) => {
+      const value = siblingOrder(el);
+      return value != null && value > order;
+    });
+    if (later) {
+      later.before(block);
+      return;
+    }
+    /* 否则插到「排在我前面」的最后一个段落后面 */
+    let anchor = null;
+    siblings.forEach((el) => {
+      const value = siblingOrder(el);
+      if (value != null && value < order) anchor = el;
+    });
+    if (anchor) anchor.after(block);
+  }
+
+  function insertSectionBlock(editor, sectionId) {
+    if (!editor) return;
+    const selection = window.getSelection();
+    const range = restoreEditorRange(editor) || (selection.rangeCount ? selection.getRangeAt(0) : null);
+
+    if (!sectionId) {
+      /* 选「正文」：把光标所在段落还原成普通段落 */
+      const block = range ? caretBlock(editor, range) : null;
+      if (block && block.hasAttribute("data-sec")) {
+        delete block.dataset.sec;
+        block.querySelectorAll(".rv-head").forEach((head) => head.remove());
+        placeCaretAtElementEdge(block, false);
+      }
+      return;
+    }
+
+    const section = REVIEW_SECTION_MAP[sectionId];
+    if (!section) return;
+    const block = range ? caretBlock(editor, range) : null;
+    /* 光标已经在这个段落里，不用重建，直接写 */
+    if (block && (block.getAttribute("data-sec") === sectionId || sectionBlockOf(block) === sectionId)) return;
+    /* 已经有这个段落的框：跳过去接着写，绝不再加一个 */
+    const existing = Array.prototype.find.call(editor.querySelectorAll("[data-sec]"), (node) => node.getAttribute("data-sec") === sectionId)
+      || Array.prototype.find.call(editor.querySelectorAll("p,div,li"), (node) => sectionBlockOf(node) === sectionId);
+    if (existing && existing !== block) {
+      existing.scrollIntoView({ block: "center", behavior: "smooth" });
+      placeCaretAtElementEdge(existing, false);
+      syncEditorToolbar();
+      return;
+    }
+    const blockBody = block ? block.cloneNode(true) : null;
+    blockBody?.querySelectorAll(".rv-head").forEach((head) => head.remove());
+    const blockEmpty = !blockBody?.textContent.trim() && !blockBody?.querySelector("img, hr");
+    if (block && block.hasAttribute("data-sec") && blockEmpty) {
+      block.dataset.sec = sectionId;
+      const old = block.querySelector(".rv-head");
+      const head = sectionHeadNode(section);
+      if (old) old.replaceWith(head);
+      else block.insertBefore(head, block.firstChild);
+      placeSectionBlock(editor, block, sectionId);
+      placeCaretAtElementEdge(block, false);
+      return;
+    }
+
+    const paragraph = document.createElement("p");
+    paragraph.dataset.sec = sectionId;
+    paragraph.appendChild(sectionHeadNode(section));
+    paragraph.appendChild(document.createTextNode("\u00a0\u00a0"));
+
+    const isEmptyBlock = block && !block.textContent.trim() && !block.querySelector("img,hr");
+    if (isEmptyBlock) block.replaceWith(paragraph);
+    else if (block && block.parentNode === editor) block.after(paragraph);
+    else editor.appendChild(paragraph);
+    /* 落位：按固定顺序插到该在的地方，而不是随便跟在后面 */
+    placeSectionBlock(editor, paragraph, sectionId);
+
+    const textNode = paragraph.lastChild;
+    const caret = document.createRange();
+    caret.setStart(textNode, textNode.length);
+    caret.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(caret);
+    paragraph.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  function currentDetailEntry() {
+    if (state.route.name !== "entry") return null;
+    return state.entries.find((item) => item.id === state.route.id) || null;
+  }
+
+  function openSectionModal(sectionId) {
+    const section = REVIEW_SECTION_MAP[sectionId];
+    if (!section) return;
+    const editor = document.querySelector("#detail-editor");
+    const entry = currentDetailEntry();
+    const html = editor ? editor.innerHTML : (entry?.detailHtml || "");
+    const scores = editor ? readDimScoresFromForm() : dimScoresOf(entry);
+    const text = sectionText(html, sectionId);
+    const score = Number(scores[sectionId] || 0);
+    openModal(`
+      <h2>${section.emoji} ${escapeHtml(section.name)}</h2>
+      ${section.axis ? `<p class="sec-modal-score">六维分值 <strong>${score.toFixed(1)}</strong> / 5</p>` : ""}
+      <div class="sec-modal-body">${text ? escapeHtml(text).replace(/\n/g, "<br>") : `<span class="detail-empty">还没有写这一项。</span>`}</div>
+      <div class="modal-actions"><button class="button" type="button" data-action="close-modal">关闭</button></div>
+    `);
+  }
+
+  /* ===== 键盘上方的编辑工具条 ===== */
+  function updateEditorDock() {
+    const dock = document.querySelector("#editor-dock");
+    const editor = document.querySelector("#detail-editor");
+    if (!dock || !editor) return;
+    const focused = document.activeElement === editor || editor.contains(document.activeElement);
+    const touch = window.matchMedia("(pointer: coarse)").matches;
+    const viewport = window.visualViewport;
+    const fab = document.querySelector("#save-fab");
+    if (focused && touch && viewport) {
+      const keyboard = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop);
+      dock.classList.add("is-floating");
+      dock.style.bottom = `${keyboard}px`;
+      if (fab) fab.style.bottom = `${keyboard + 12}px`;
+    } else {
+      dock.classList.remove("is-floating");
+      dock.style.bottom = "";
+      if (fab) fab.style.bottom = "";
+    }
+  }
+
   function editorEntryHtml() {
     const editor = document.querySelector("#detail-editor");
     if (!editor) return { detailHtml: "", reviewImageIds: [] };
@@ -2048,9 +3477,23 @@
     const summary = document.querySelector("#entry-summary").value.trim();
     const leadRole = document.querySelector("#entry-lead-role")?.value.trim() || "";
     const supportRole = document.querySelector("#entry-support-role")?.value.trim() || "";
+    let people = [];
+    try {
+      const rawPeople = document.querySelector("#entry-people")?.value || "";
+      const parsed = rawPeople ? JSON.parse(rawPeople) : [];
+      if (Array.isArray(parsed)) people = parsed.filter((item) => item && item.label).slice(0, 12);
+    } catch (error) {
+      people = [];
+    }
+    const dimScores = readDimScoresFromForm();
     const { detailHtml, reviewImageIds } = editorEntryHtml();
     let coverImageId = form.dataset.coverAssetId || original?.coverImageId || null;
-    if (form.dataset.removeCover === "1") coverImageId = null;
+    let coverUrl = form.dataset.coverUrl !== undefined ? (form.dataset.coverUrl || "") : (original?.coverUrl || "");
+    if (form.dataset.removeCover === "1") {
+      coverImageId = null;
+      coverUrl = "";
+    }
+    if (coverImageId) coverUrl = "";
     const now = new Date().toISOString();
     const entry = {
       id: original?.id || uid("entry"),
@@ -2067,10 +3510,13 @@
       isCasual: document.querySelector("#entry-is-casual")?.checked === true,
       series,
       coverImageId,
+      coverUrl,
       rating: formRating(),
       summary,
       leadRole,
       supportRole,
+      people,
+      dimScores,
       detailHtml,
       reviewImageIds,
       createdAt: original?.createdAt || now,
@@ -2150,19 +3596,39 @@
     (card.querySelector(".excerpt-card-main") || card).appendChild(menu);
   }
 
-  function openModal(content) {
-    const root = document.querySelector("#modal-root");
-    root.innerHTML = `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true">${content}</section></div>`;
-    hydrateIcons(root);
-    root.querySelector("input,select,button")?.focus();
+  /* 弹窗打开时压一条历史记录，手机返回键就能直接关掉弹窗 */
+  function pushOverlayState() {
+    try {
+      history.pushState({ cbOverlay: true }, "");
+    } catch (error) {
+      /* 某些环境不让改历史，忽略即可 */
+    }
   }
 
-  function closeModal() {
-    document.querySelector("#modal-root").innerHTML = "";
+  function dismissModal() {
+    const root = document.querySelector("#modal-root");
+    if (root) root.innerHTML = "";
     state.pendingDeleteSubcategory = null;
     state.nameModalCallback = null;
     state.datePickerTarget = "";
     state.datePickerValue = "";
+  }
+
+  function openModal(content) {
+    const root = document.querySelector("#modal-root");
+    const wasOpen = !!root.querySelector(".modal-backdrop");
+    root.innerHTML = `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true">${content}</section></div>`;
+    hydrateIcons(root);
+    root.querySelector("input,select,button")?.focus();
+    if (!wasOpen && !history.state?.cbOverlay) pushOverlayState();
+  }
+
+  function closeModal() {
+    if (history.state?.cbOverlay) {
+      history.back();
+      return;
+    }
+    dismissModal();
   }
 
   function showToast(message, type = "") {
@@ -2174,9 +3640,19 @@
     window.setTimeout(() => toast.remove(), 3600);
   }
 
-  function openLightbox(src) {
+  function openLightbox(src, options = {}) {
     const root = document.querySelector("#lightbox-root");
-    root.innerHTML = `<div class="lightbox"><button class="lightbox-close" type="button" data-action="close-lightbox" aria-label="关闭">×</button><img src="${escapeAttr(src)}" alt="放大查看"></div>`;
+    const download = options.download
+      ? `<a class="lightbox-download" href="${escapeAttr(src)}" download="${escapeAttr(options.download)}">${icon("download")} 下载图片</a>`
+      : "";
+    if (!root.querySelector(".lightbox") && !history.state?.cbOverlay) pushOverlayState();
+    root.innerHTML = `
+      <div class="lightbox">
+        <button class="lightbox-close" type="button" data-action="close-lightbox" aria-label="关闭">×</button>
+        ${download}
+        <img src="${escapeAttr(src)}" alt="放大查看">
+      </div>`;
+    hydrateIcons(root);
   }
 
   function openNameModal(title, value, callback) {
@@ -2193,24 +3669,164 @@
 
   function openCategoryManager(groupId) {
     const group = getSubcategoryGroup(groupId);
-    const items = state.subcategories
-      .filter((item) => getSubcategoryGroup(item.group || item.category).id === group.id)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const items = subcategoriesForGroup(group.id);
     openModal(`
       <h2>管理${escapeHtml(group.name)}子分类</h2>
-      <p>${escapeHtml(group.hint)}。删除子分类时，使用它的条目会自动归入“未分类”。</p>
+      <p>${escapeHtml(group.hint)}。点标签可重命名或删除；长按标签可以拖动排序。删除后用到它的条目会归入“未分类”。</p>
       <div class="field">
         <label for="new-subcategory-name">新建子分类</label>
-        <div style="display:flex;gap:8px"><input class="input" id="new-subcategory-name" maxlength="40" placeholder="例如：悬疑"><button class="button primary" type="button" data-action="add-subcategory" data-group="${escapeAttr(group.id)}">添加</button></div>
+        <div class="inline-add"><input class="input" id="new-subcategory-name" maxlength="40" placeholder="例如：悬疑"><button class="button primary" type="button" data-action="add-subcategory" data-group="${escapeAttr(group.id)}">添加</button></div>
       </div>
-      <div class="backup-list">
-        ${items.length ? items.map((item) => `
-          <div class="backup-item"><strong>${escapeHtml(item.name)}</strong><span style="display:flex;gap:5px;flex:0 0 auto"><button class="button subtle" type="button" data-action="rename-subcategory" data-id="${escapeAttr(item.id)}">重命名</button><button class="button danger" type="button" data-action="delete-subcategory" data-id="${escapeAttr(item.id)}">删除</button></span></div>
-        `).join("") : `<div class="empty-state" style="padding:22px 12px">这个分组还没有自建子分类。</div>`}
+      <div class="sub-tag-grid" data-drag-container="subcategory" data-drag-group="${escapeAttr(group.id)}">
+        ${items.length ? items.map((item) => {
+          const count = state.entries.filter((entry) => (entry.subcategoryIds || []).includes(item.id)).length;
+          return `<button class="sub-tag" type="button" data-action="sub-tag" data-drag-id="${escapeAttr(item.id)}" data-id="${escapeAttr(item.id)}"><span class="sub-tag-grip" aria-hidden="true">⠿</span><span>${escapeHtml(item.name)}</span><small>${count}</small></button>`;
+        }).join("") : `<div class="empty-state" style="padding:20px 12px">这个分组还没有自建子分类。</div>`}
       </div>
       <div class="modal-actions"><button class="button" type="button" data-action="close-modal">完成</button></div>
     `);
   }
+
+  function openSubTagActions(item) {
+    const group = getSubcategoryGroup(item.group || item.category);
+    const list = subcategoriesForGroup(group.id);
+    const index = list.findIndex((candidate) => candidate.id === item.id);
+    openModal(`
+      <h2>${escapeHtml(item.name)}</h2>
+      <p>${escapeHtml(group.name)}子分类</p>
+      <div class="sub-tag-actions">
+        <button class="button" type="button" data-action="rename-subcategory" data-id="${escapeAttr(item.id)}">重命名</button>
+        <button class="button danger" type="button" data-action="delete-subcategory" data-id="${escapeAttr(item.id)}">删除</button>
+      </div>
+      <div class="modal-actions"><button class="button" type="button" data-action="back-to-manager" data-group="${escapeAttr(group.id)}">返回</button></div>
+    `);
+  }
+
+  /* ===== 拖动排序 ===== */
+  async function persistDragOrder(container) {
+    const ids = Array.prototype.map.call(container.querySelectorAll("[data-drag-id]"), (el) => el.getAttribute("data-drag-id"));
+    if (!ids.length) return;
+    const list = state.subcategories.slice();
+    let next = 0;
+    ids.forEach((id) => {
+      const row = list.find((item) => item.id === id);
+      if (row) row.sortOrder = next++;
+    });
+    list
+      .filter((row) => !ids.includes(row.id))
+      .sort((a, b) => (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0))
+      .forEach((row) => { row.sortOrder = next++; });
+    await DB.putMany(DB.STORES.subcategories, list);
+    await loadData();
+    const groupId = container.getAttribute("data-drag-group");
+    if (container.closest("#modal-root") && groupId) {
+      openCategoryManager(groupId);
+      return;
+    }
+    renderRoute();
+  }
+
+  function installDragSort() {
+    if (window.__cbDragBound) return;
+    window.__cbDragBound = true;
+
+    let item = null;
+    let container = null;
+    let timer = 0;
+    let startX = 0;
+    let startY = 0;
+    let active = false;
+    let moved = false;
+
+    document.addEventListener("pointerdown", (event) => {
+      const target = event.target.closest("[data-drag-id]");
+      if (!target || event.button > 0) return;
+      const box = target.closest("[data-drag-container]");
+      if (!box) return;
+      if (event.target.closest("input, textarea, select")) return;
+      item = target;
+      container = box;
+      startX = event.clientX;
+      startY = event.clientY;
+      moved = false;
+      const grip = event.target.closest("[data-drag-grip], .chip-grip, .sub-tag-grip");
+      active = !!grip;
+      if (active) {
+        item.classList.add("is-dragging");
+        event.preventDefault();
+        if (navigator.vibrate) navigator.vibrate(8);
+      } else {
+        timer = window.setTimeout(() => {
+          if (!item) return;
+          active = true;
+          item.classList.add("is-dragging");
+          if (navigator.vibrate) navigator.vibrate(10);
+        }, 180);
+      }
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", onEnd, true);
+      window.addEventListener("pointercancel", onEnd, true);
+    }, true);
+
+    function onMove(event) {
+      if (!item) return;
+      if (!active) {
+        if (Math.hypot(event.clientX - startX, event.clientY - startY) > 12) window.clearTimeout(timer);
+        return;
+      }
+      if (!moved) {
+        if (Math.hypot(event.clientX - startX, event.clientY - startY) < 8) return;
+        moved = true;
+      }
+      event.preventDefault();
+      const siblings = Array.prototype.filter.call(container.querySelectorAll("[data-drag-id]"), (el) => el !== item);
+      let after = null;
+      siblings.forEach((el) => {
+        const rect = el.getBoundingClientRect();
+        if (event.clientY > rect.top + rect.height / 2) after = el;
+      });
+      const firstDraggable = siblings[0] || null;
+      if (after) {
+        if (after.nextElementSibling !== item) after.after(item);
+      } else if (firstDraggable && firstDraggable !== item && firstDraggable.previousElementSibling !== item) {
+        /* 只插到第一个可拖项之前，别越过「全部 / 未分类」 */
+        container.insertBefore(item, firstDraggable);
+      }
+      const height = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+      if (event.clientY < 90) window.scrollBy(0, -14);
+      else if (event.clientY > height - 90) window.scrollBy(0, 14);
+    }
+
+    function onEnd() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+      window.clearTimeout(timer);
+      const dragged = active && moved;
+      const box = container;
+      const node = item;
+      item = null;
+      container = null;
+      active = false;
+      moved = false;
+      if (node) node.classList.remove("is-dragging");
+      if (dragged && box) {
+        window.__cbDragJustEnded = Date.now();
+        if (node) node.classList.add("cb-drag-done");
+        persistDragOrder(box);
+      }
+    }
+
+    document.addEventListener("click", (event) => {
+      if (!window.__cbDragJustEnded) return;
+      if (Date.now() - window.__cbDragJustEnded < 450) {
+        event.preventDefault();
+        event.stopPropagation();
+        window.__cbDragJustEnded = 0;
+      }
+    }, true);
+  }
+
 
   function openDeleteSubcategoryModal(item) {
     const count = state.entries.filter((entry) => (entry.subcategoryIds || []).includes(item.id)).length;
@@ -2238,6 +3854,7 @@
       group: group.id,
       category: group.defaultCategory,
       name: cleanName,
+      sortOrder: subcategoriesForGroup(group.id).length,
       createdAt: new Date().toISOString()
     });
     await loadData();
@@ -2312,6 +3929,7 @@
       summary: entry.summary || "",
       leadRole: entry.leadRole || "",
       supportRole: entry.supportRole || "",
+      dimScores: normalizeDimScores(entry.dimScores),
       detailHtml: exportDetailHtml(entry, assetPathById),
       reviewImages: Array.from(new Set(collectAssetIds(entry).map((id) => assetPathById.get(id)).filter(Boolean))),
       createdAt: entry.createdAt,
@@ -2446,6 +4064,7 @@
           summary: String(item.summary || ""),
           leadRole: String(item.leadRole || ""),
           supportRole: String(item.supportRole || ""),
+          dimScores: normalizeDimScores(item.dimScores),
           detailHtml: detail.html,
           reviewImageIds: detail.usedIds,
           createdAt: item.createdAt || new Date().toISOString(),
@@ -2519,7 +4138,24 @@
       if (action !== "excerpt-menu") closeExcerptMenu();
 
       if (action === "close-lightbox") {
-        document.querySelector("#lightbox-root").innerHTML = "";
+        if (history.state?.cbOverlay) history.back();
+        else document.querySelector("#lightbox-root").innerHTML = "";
+        return;
+      }
+      if (action === "open-cover") {
+        const assetId = actionElement.dataset.id;
+        const url = assetUrl(assetId);
+        if (!url) return;
+        const asset = state.assetsById.get(assetId);
+        const mime = asset?.mimeType || "";
+        const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : "jpg";
+        const entry = state.route.name === "entry" ? state.entries.find((item) => item.id === state.route.id) : null;
+        const name = String(entry?.title || "封面").replace(/[\\/:*?"<>|]/g, "-");
+        openLightbox(url, { download: `${name}.${ext}` });
+        return;
+      }
+      if (action === "hex-label") {
+        openSectionModal(actionElement.dataset.sec);
         return;
       }
       if (action === "add-excerpt") {
@@ -2740,6 +4376,196 @@
         state.datePickerValue = "";
         return commitDatePicker();
       }
+      if (action === "person-card") {
+        openPersonCard(actionElement.dataset.name || "");
+        return;
+      }
+      if (action === "open-search") {
+        openSearchModal();
+        return;
+      }
+      if (action === "search-run") {
+        await searchRun();
+        return;
+      }
+      if (action === "search-import") {
+        await searchImport(actionElement.dataset.id, actionElement);
+        return;
+      }
+      if (action === "delete-person") {
+        await deletePerson(actionElement.dataset.name || "");
+        return;
+      }
+      if (action === "edit-person") {
+        openPersonEditor(actionElement.dataset.name || "");
+        return;
+      }
+      if (action === "save-person-edit") {
+        const label = actionElement.dataset.label || "";
+        const patch = {
+          name: document.querySelector("#pe-name")?.value.trim() || "",
+          original: document.querySelector("#pe-original")?.value.trim() || "",
+          character: document.querySelector("#pe-character")?.value.trim() || "",
+          bio: document.querySelector("#pe-bio")?.value || ""
+        };
+        const apply = (item) => {
+          if (!item || item.label !== label) return item;
+          const next = { ...item, ...patch };
+          next.label = next.character ? `${next.character}(${next.name || next.original || label})` : (next.name || label);
+          return next;
+        };
+        const entry = state.route.name === "entry" ? state.entries.find((item) => item.id === state.route.id) : null;
+        const peopleInput = document.querySelector("#entry-people");
+        if (entry) {
+          const before = entry.people || [];
+          entry.people = before.map(apply);
+          const after = entry.people.find((item) => item && before.some((old) => old.label === label && old !== item));
+          const nextLabel = after?.label || label;
+          if (nextLabel !== label) {
+            entry.leadRole = replacePersonInText(entry.leadRole, label, nextLabel);
+            entry.supportRole = replacePersonInText(entry.supportRole, label, nextLabel);
+            entry.author = replacePersonInText(entry.author, label, nextLabel);
+          }
+          await DB.put(DB.STORES.entries, entry);
+          closeModal();
+          renderRoute();
+          showToast("人物信息已更新", "success");
+          return;
+        }
+        if (peopleInput) {
+          let list = [];
+          try { list = JSON.parse(peopleInput.value || "[]"); } catch (error) { list = []; }
+          const before = Array.isArray(list) ? list : [];
+          const updated = before.map(apply);
+          const after = updated.find((item, index) => item && before[index] && before[index].label === label && item.label !== label);
+          writePeopleList(updated);
+          if (after?.label && after.label !== label) {
+            ["#entry-lead-role", "#entry-support-role", "#entry-author"].forEach((selector) => {
+              const input = document.querySelector(selector);
+              if (input) input.value = replacePersonInText(input.value, label, after.label);
+            });
+          }
+          refreshPeopleEditor();
+          closeModal();
+          showToast("人物信息已更新，保存条目后生效", "success");
+          return;
+        }
+        closeModal();
+        return;
+      }
+      if (action === "toggle-person-bio") {
+        const bio = document.querySelector("#modal-root .person-bio");
+        const button = actionElement;
+        if (bio) {
+          const collapsed = bio.dataset.collapsed === "1";
+          bio.dataset.collapsed = collapsed ? "0" : "1";
+          if (button) button.textContent = collapsed ? "收起" : "展开全文";
+        }
+        return;
+      }
+      if (action === "save-entry-quick") {
+        const form = document.querySelector("#entry-form");
+        if (form) form.requestSubmit();
+        return;
+      }
+      if (action === "save-search-source") {
+        const select = document.querySelector("#search-source");
+        state.searchSource = SEARCH_SOURCES[select?.value] ? select.value : "neodb";
+        state.tmdbBaseUrl = document.querySelector("#tmdb-base")?.value.trim().replace(/\/+$/, "") || "";
+        state.bgmBaseUrl = document.querySelector("#bgm-base")?.value.trim().replace(/\/+$/, "") || "";
+        state.neoBaseUrl = document.querySelector("#neo-base")?.value.trim().replace(/\/+$/, "") || "";
+        state.nameFormat = document.querySelector("#name-format")?.value === "zh-en" ? "zh-en" : "zh";
+        await DB.setMeta("searchSource", state.searchSource);
+        await DB.setMeta("tmdbBaseUrl", state.tmdbBaseUrl);
+        await DB.setMeta("bgmBaseUrl", state.bgmBaseUrl);
+        await DB.setMeta("neoBaseUrl", state.neoBaseUrl);
+        await DB.setMeta("nameFormat", state.nameFormat);
+        showToast("搜索设置已保存", "success");
+        return;
+      }
+      if (action === "test-search-source") {
+        const select = document.querySelector("#search-source");
+        const source = SEARCH_SOURCES[select?.value] ? select.value : "neodb";
+        const baseInput = document.querySelector("#tmdb-base");
+        const previousBase = state.tmdbBaseUrl;
+        const previousBgmBase = state.bgmBaseUrl;
+        state.tmdbBaseUrl = baseInput ? baseInput.value.trim().replace(/\/+$/, "") : previousBase;
+        const bgmInput = document.querySelector("#bgm-base");
+        state.bgmBaseUrl = bgmInput ? bgmInput.value.trim().replace(/\/+$/, "") : previousBgmBase;
+        const prevNeo = state.neoBaseUrl;
+        const neoInput = document.querySelector("#neo-base");
+        state.neoBaseUrl = neoInput ? neoInput.value.trim().replace(/\/+$/, "") : prevNeo;
+        const status = document.querySelector("#search-test-status");
+        const button = actionElement;
+        const startedAt = Date.now();
+        const setStatus = (text, kind = "") => {
+          if (!status) return;
+          status.textContent = text;
+          status.dataset.kind = kind;
+        };
+        const tick = () => setStatus(`测试中… ${Math.round((Date.now() - startedAt) / 1000)} 秒`);
+        tick();
+        const timer = window.setInterval(tick, 500);
+        if (button) button.disabled = true;
+        let result = "";
+        let successText = "";
+        let kind = "ok";
+        try {
+          if (source === "off") {
+            result = "搜索是关闭状态，不需要连接。";
+          } else if (source === "neodb") {
+            const result = await neoRequest("/api/catalog/search?query=matrix");
+            const list = result.data?.data;
+            if (!Array.isArray(list) || !list.length) throw new Error("NeoDB 返回异常");
+            result.bgmBase = result.base;
+            state.neoBase = result.base;
+            successText = `成功：已连上 NeoDB（${result.base}）`;
+          } else if (source === "bangumi") {
+            const data = await httpJson(`${bgmBase()}/v0/subjects/2`);
+            if (!data?.id) throw new Error("Bangumi 返回异常");
+            result = `成功：已连上 Bangumi${state.bgmBaseUrl ? "（走代理）" : "（直连）"}。`;
+          } else {
+            const data = await tmdbRequest("/health");
+            if (!data?.ok) throw new Error("代理返回异常");
+            if (data.hasKey === false) throw new Error("代理能连上，但没配 TMDB_KEY");
+            result = "成功：TMDB 代理能连上。";
+          }
+          state.searchSource = source;
+          await DB.setMeta("searchSource", source);
+          await DB.setMeta("tmdbBaseUrl", state.tmdbBaseUrl);
+          await DB.setMeta("bgmBaseUrl", state.bgmBaseUrl);
+          await DB.setMeta("neoBaseUrl", state.neoBaseUrl);
+        } catch (error) {
+          state.tmdbBaseUrl = previousBase;
+          state.bgmBaseUrl = previousBgmBase;
+          state.neoBaseUrl = prevNeo;
+          kind = "error";
+          result = `失败：${error.message || "连接失败"}`;
+        } finally {
+          window.clearInterval(timer);
+          if (button) button.disabled = false;
+          const spent = ((Date.now() - startedAt) / 1000).toFixed(1);
+          const shown = successText || result;
+          setStatus(kind === "ok" ? `${shown}（${spent} 秒）` : `${shown}（${spent} 秒 · ${runtimeLabel()}）`, kind);
+          showToast(shown, kind === "ok" ? "success" : "error");
+        }
+        return;
+      }
+      if (action === "sub-tag") {
+        const item = state.subcategories.find((candidate) => candidate.id === actionElement.dataset.id);
+        if (item) openSubTagActions(item);
+        return;
+      }
+      if (action === "back-to-manager") {
+        openCategoryManager(actionElement.dataset.group);
+        return;
+      }
+      if (action === "toggle-sub-order") {
+        const target = actionElement.dataset.category || "";
+        state.subOrderGroup = state.subOrderGroup === target ? "" : target;
+        renderRoute();
+        return;
+      }
       if (action === "add-subcategory") {
         await addSubcategory(actionElement.dataset.group || actionElement.dataset.category, document.querySelector("#new-subcategory-name")?.value);
         return;
@@ -2826,6 +4652,14 @@
     });
 
     window.addEventListener("hashchange", renderRoute);
+    window.addEventListener("popstate", () => {
+      if (document.querySelector("#modal-root .modal-backdrop")) {
+        dismissModal();
+        return;
+      }
+      const lightbox = document.querySelector("#lightbox-root .lightbox");
+      if (lightbox) document.querySelector("#lightbox-root").innerHTML = "";
+    });
     window.addEventListener("resize", closeActionMenu);
     window.addEventListener("scroll", closeActionMenu, { passive: true });
     document.addEventListener("selectionchange", syncEditorToolbar);
