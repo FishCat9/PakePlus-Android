@@ -1,5 +1,5 @@
 /* CineBook Service Worker：缓存静态应用外壳，便于安装后离线打开。 */
-const CACHE_NAME = "cinebook-shell-v12";
+const CACHE_NAME = "cinebook-shell-v35";
 const APP_SHELL = [
   "./",
   "index.html",
